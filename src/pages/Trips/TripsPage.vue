@@ -14,9 +14,11 @@ import {
 import maskotMemeriksa from "@/assets/brand/maskot-memeriksa.png";
 import AppLayout from "@/layouts/AppLayout.vue";
 import AppModal from "@/components/ui/AppModal.vue";
+import DateInput from "@/components/ui/DateInput.vue";
 import StatusBadge from "@/components/ui/StatusBadge.vue";
 import { api, extractErrorMessage } from "@/services/api";
 import { useToast } from "@/composables/useToast";
+import { formatDateDDMMYYYY, getTripYearOptions } from "@/utils/date";
 import type {
   Department,
   Employee,
@@ -44,8 +46,7 @@ const filters = reactive({
   includeDeleted: false,
 });
 
-const currentYear = new Date().getFullYear();
-const yearOptions = Array.from({ length: 6 }, (_, i) => currentYear - 4 + i).reverse();
+const yearOptions = getTripYearOptions();
 
 // Form Modal
 const showFormModal = ref(false);
@@ -436,6 +437,14 @@ async function handleSave() {
     toast.warning("Validasi Peserta", "Pilih minimal satu pegawai peserta.");
     return;
   }
+  if (overlapWarnings.value.length > 0) {
+    const names = [...new Set(overlapWarnings.value.map((w) => w.employeeName))].join(", ");
+    toast.error(
+      "Jadwal Tumpang Tindih Ditolak",
+      `Tidak dapat menyimpan karena ${names} sudah memiliki surat tugas di tanggal tersebut.`
+    );
+    return;
+  }
 
   saving.value = true;
   try {
@@ -639,7 +648,7 @@ onMounted(loadAll);
             >
               <td class="px-4 py-3">
                 <p class="font-semibold text-slate-900">{{ t.assignmentNumber }}</p>
-                <p class="text-[11px] text-slate-500">Tgl Surat: {{ t.assignmentDate }}</p>
+                <p class="text-[11px] text-slate-500">Tgl Surat: {{ formatDateDDMMYYYY(t.assignmentDate) }}</p>
                 <StatusBadge v-if="t.deletedAt" variant="deleted" class="mt-1" />
               </td>
               <td class="px-4 py-3">
@@ -657,7 +666,7 @@ onMounted(loadAll);
                 <p class="truncate text-slate-500" :title="t.purpose">{{ t.purpose }}</p>
               </td>
               <td class="px-4 py-3 text-slate-700 whitespace-nowrap">
-                <p>{{ t.departureDate }} s.d. {{ t.returnDate }}</p>
+                <p>{{ formatDateDDMMYYYY(t.departureDate) }} s.d. {{ formatDateDDMMYYYY(t.returnDate) }}</p>
                 <p class="text-[11px] text-slate-500">{{ t.durationDays }} hari</p>
               </td>
               <td class="px-4 py-3 text-right font-semibold text-slate-800 whitespace-nowrap">
@@ -742,10 +751,9 @@ onMounted(loadAll);
                 <label class="mb-1 block text-xs font-semibold text-slate-700">
                   Tanggal Surat Tugas *
                 </label>
-                <input
+                <DateInput
                   v-model="form.assignmentDate"
-                  type="date"
-                  class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-brand-700 focus:outline-none"
+                  input-class="w-full rounded-lg border border-slate-300 bg-white py-2 pl-3 pr-8 text-sm focus:border-brand-700 focus:outline-none"
                 />
               </div>
             </div>
@@ -820,20 +828,18 @@ onMounted(loadAll);
                 <label class="mb-1 block text-xs font-semibold text-slate-700">
                   Tanggal Berangkat *
                 </label>
-                <input
+                <DateInput
                   v-model="form.departureDate"
-                  type="date"
-                  class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-brand-700 focus:outline-none"
+                  input-class="w-full rounded-lg border border-slate-300 bg-white py-2 pl-3 pr-8 text-sm focus:border-brand-700 focus:outline-none"
                 />
               </div>
               <div>
                 <label class="mb-1 block text-xs font-semibold text-slate-700">
                   Tanggal Kembali *
                 </label>
-                <input
+                <DateInput
                   v-model="form.returnDate"
-                  type="date"
-                  class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-brand-700 focus:outline-none"
+                  input-class="w-full rounded-lg border border-slate-300 bg-white py-2 pl-3 pr-8 text-sm focus:border-brand-700 focus:outline-none"
                 />
               </div>
             </div>
@@ -896,14 +902,14 @@ onMounted(loadAll);
               </label>
             </div>
 
-            <!-- Overlap warning box -->
+            <!-- Overlap rejection box -->
             <div
               v-if="overlapWarnings.length > 0"
-              class="rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900"
+              class="rounded-lg border border-rose-300 bg-rose-50 p-3 text-xs text-rose-900"
             >
-              <div class="flex items-center gap-2 font-semibold">
-                <AlertTriangle class="h-4 w-4 shrink-0 text-amber-600" />
-                Peringatan Jadwal Tumpang Tindih
+              <div class="flex items-center gap-2 font-semibold text-rose-800">
+                <AlertTriangle class="h-4 w-4 shrink-0 text-rose-600" />
+                Jadwal Tumpang Tindih Ditolak (Tidak Dapat Disimpan)
               </div>
               <ul class="mt-1.5 list-disc space-y-1 pl-5 text-[11px]">
                 <li
@@ -913,7 +919,7 @@ onMounted(loadAll);
                   <span class="font-semibold">{{ w.employeeName }}</span> sudah terjadwal pada ST
                   <span class="font-semibold">{{ w.conflictingAssignmentNumber }}</span> ({{
                     w.conflictingDestination
-                  }}, {{ w.conflictingDepartureDate }} s.d. {{ w.conflictingReturnDate }}).
+                  }}, {{ formatDateDDMMYYYY(w.conflictingDepartureDate) }} s.d. {{ formatDateDDMMYYYY(w.conflictingReturnDate) }}).
                 </li>
               </ul>
             </div>
@@ -999,10 +1005,9 @@ onMounted(loadAll);
               </div>
               <div>
                 <label class="mb-1 block font-semibold text-slate-700">Tanggal SPPD</label>
-                <input
+                <DateInput
                   v-model="activeParticipantDetail.sppdDate"
-                  type="date"
-                  class="w-full rounded border border-slate-300 px-2.5 py-1.5"
+                  input-class="w-full rounded border border-slate-300 bg-white py-1.5 pl-2.5 pr-7 text-xs"
                 />
               </div>
               <div>
@@ -1016,10 +1021,9 @@ onMounted(loadAll);
               </div>
               <div>
                 <label class="mb-1 block font-semibold text-slate-700">Tanggal Bukti</label>
-                <input
+                <DateInput
                   v-model="activeParticipantDetail.tbkDate"
-                  type="date"
-                  class="w-full rounded border border-slate-300 px-2.5 py-1.5"
+                  input-class="w-full rounded border border-slate-300 bg-white py-1.5 pl-2.5 pr-7 text-xs"
                 />
               </div>
             </div>
@@ -1176,18 +1180,16 @@ onMounted(loadAll);
                   <div class="grid grid-cols-2 gap-1.5">
                     <div>
                       <label class="mb-1 block font-semibold text-slate-700">Check In</label>
-                      <input
+                      <DateInput
                         v-model="activeParticipantDetail.hotelCheckinDate"
-                        type="date"
-                        class="w-full rounded border border-slate-300 px-1.5 py-1.5"
+                        input-class="w-full rounded border border-slate-300 bg-white py-1.5 pl-1.5 pr-7 text-xs"
                       />
                     </div>
                     <div>
                       <label class="mb-1 block font-semibold text-slate-700">Check Out</label>
-                      <input
+                      <DateInput
                         v-model="activeParticipantDetail.hotelCheckoutDate"
-                        type="date"
-                        class="w-full rounded border border-slate-300 px-1.5 py-1.5"
+                        input-class="w-full rounded border border-slate-300 bg-white py-1.5 pl-1.5 pr-7 text-xs"
                       />
                     </div>
                   </div>
@@ -1221,7 +1223,10 @@ onMounted(loadAll);
                     </div>
                     <div>
                       <label class="mb-0.5 block text-[11px] font-semibold">Tanggal</label>
-                      <input v-model="activeParticipantDetail.depDate" type="date" class="w-full rounded border border-slate-300 bg-white px-1.5 py-1" />
+                      <DateInput
+                        v-model="activeParticipantDetail.depDate"
+                        input-class="w-full rounded border border-slate-300 bg-white py-1 pl-1.5 pr-7 text-xs"
+                      />
                     </div>
                     <div>
                       <label class="mb-0.5 block text-[11px] font-semibold">Asal</label>
@@ -1263,7 +1268,10 @@ onMounted(loadAll);
                     </div>
                     <div>
                       <label class="mb-0.5 block text-[11px] font-semibold">Tanggal</label>
-                      <input v-model="activeParticipantDetail.retDate" type="date" class="w-full rounded border border-slate-300 bg-white px-1.5 py-1" />
+                      <DateInput
+                        v-model="activeParticipantDetail.retDate"
+                        input-class="w-full rounded border border-slate-300 bg-white py-1 pl-1.5 pr-7 text-xs"
+                      />
                     </div>
                     <div>
                       <label class="mb-0.5 block text-[11px] font-semibold">Asal</label>
@@ -1319,7 +1327,7 @@ onMounted(loadAll);
           </div>
           <div>
             <p class="text-slate-500">Tanggal Surat</p>
-            <p class="font-semibold text-slate-900">{{ detailTrip.assignmentDate }}</p>
+            <p class="font-semibold text-slate-900">{{ formatDateDDMMYYYY(detailTrip.assignmentDate) }}</p>
           </div>
           <div>
             <p class="text-slate-500">Jenis Perjalanan</p>
@@ -1336,7 +1344,7 @@ onMounted(loadAll);
           <div>
             <p class="text-slate-500">Durasi</p>
             <p class="font-semibold text-slate-900">
-              {{ detailTrip.departureDate }} s.d. {{ detailTrip.returnDate }} ({{ detailTrip.durationDays }} hari)
+              {{ formatDateDDMMYYYY(detailTrip.departureDate) }} s.d. {{ formatDateDDMMYYYY(detailTrip.returnDate) }} ({{ detailTrip.durationDays }} hari)
             </p>
           </div>
           <div class="col-span-2 sm:col-span-3">

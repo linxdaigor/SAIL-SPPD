@@ -6,13 +6,19 @@ use rusqlite::{params, Connection};
 use rust_xlsxwriter::{Format, Workbook};
 
 use crate::error::{AppError, AppResult};
+use crate::models::auth::OpdSettings;
 use crate::models::import::{
     AmbiguousCandidate, AmbiguousEmployeeMatch, ExcelSheetPreview, ExcelWorkbookInfo,
     ImportColumnMapping, ImportCommitResult, ImportPreviewItem, ImportPreviewResult,
     ImportRowError,
 };
+use crate::models::report::{BpkLampiran8aRow, BpkLampiran8bRow, BpkLampiranReportData};
+use crate::models::trip::TripParticipantDetailInput;
 use crate::repositories::activity_repo::log_activity;
-use crate::utils::date::{calculate_inclusive_days, now_iso, parse_flexible_date};
+use crate::services::export_service;
+use crate::utils::date::{
+    calculate_inclusive_days, format_dd_mm_yyyy, now_iso, parse_flexible_date,
+};
 
 fn cell_to_string(cell: &Data) -> String {
     match cell {
@@ -268,6 +274,10 @@ pub fn preview_import(
     file_path: &str,
     config: &ImportColumnMapping,
 ) -> AppResult<ImportPreviewResult> {
+    if config.mode == "bpk_lampiran" {
+        return preview_bpk_import(conn, file_path);
+    }
+
     let (headers, rows) = read_mapped_rows(file_path, &config.sheet_name)?;
     let header_index: HashMap<String, usize> = headers
         .iter()
@@ -733,6 +743,75 @@ fn validate_and_group_trips(
 
     let ok = errors.is_empty() && ambiguous_matches.is_empty();
     let grouped: Vec<PreparedTripGroup> = grouped_map.into_values().collect();
+
+    // Reject overlapping trips for the same employee (against DB and within the same Excel batch)
+    let mut errors = errors;
+    if ambiguous_matches.is_empty() {
+        let mut db_stmt = conn.prepare(
+            "SELECT ot.assignment_number, ot.departure_date, ot.return_date
+             FROM trip_participants tp
+             JOIN official_trips ot ON ot.id = tp.official_trip_id
+             WHERE tp.employee_id = ?1 AND ot.deleted_at IS NULL
+               AND ot.departure_date <= ?3 AND ot.return_date >= ?2",
+        )?;
+        let mut batch_ranges: HashMap<i64, Vec<(String, String, String)>> = HashMap::new();
+        for g in &grouped {
+            for &eid in &g.participant_ids {
+                let emp_name = by_id
+                    .get(&eid)
+                    .map(|e| e.name.as_str())
+                    .unwrap_or("Pegawai");
+                let conflicts: Vec<(String, String, String)> = db_stmt
+                    .query_map(params![eid, g.departure_date, g.return_date], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })?
+                    .filter_map(Result::ok)
+                    .collect();
+                for (c_no, c_dep, c_ret) in conflicts {
+                    errors.push(ImportRowError {
+                        row_number: 0,
+                        field: "Jadwal Tumpang Tindih".to_string(),
+                        message: format!(
+                            "{} pada ST '{}' ({} s.d. {}) bentrok dengan ST '{}' ({} s.d. {}) di database",
+                            emp_name,
+                            g.assignment_number,
+                            format_dd_mm_yyyy(&g.departure_date),
+                            format_dd_mm_yyyy(&g.return_date),
+                            c_no,
+                            format_dd_mm_yyyy(&c_dep),
+                            format_dd_mm_yyyy(&c_ret)
+                        ),
+                    });
+                }
+                let entry = batch_ranges.entry(eid).or_default();
+                for (prev_no, prev_dep, prev_ret) in entry.iter() {
+                    if *prev_dep <= g.return_date && *prev_ret >= g.departure_date {
+                        errors.push(ImportRowError {
+                            row_number: 0,
+                            field: "Jadwal Tumpang Tindih".to_string(),
+                            message: format!(
+                                "{} bentrok di dalam file Excel antara ST '{}' ({} s.d. {}) dan ST '{}' ({} s.d. {})",
+                                emp_name,
+                                prev_no,
+                                format_dd_mm_yyyy(prev_dep),
+                                format_dd_mm_yyyy(prev_ret),
+                                g.assignment_number,
+                                format_dd_mm_yyyy(&g.departure_date),
+                                format_dd_mm_yyyy(&g.return_date)
+                            ),
+                        });
+                    }
+                }
+                entry.push((
+                    g.assignment_number.clone(),
+                    g.departure_date.clone(),
+                    g.return_date.clone(),
+                ));
+            }
+        }
+    }
+
+    let ok = ok && errors.is_empty();
     Ok((
         ok,
         errors,
@@ -772,6 +851,10 @@ pub fn commit_import(
     user_id: Option<i64>,
     imports_dir: &Path,
 ) -> AppResult<ImportCommitResult> {
+    if config.mode == "bpk_lampiran" {
+        return commit_bpk_import(conn, file_path, user_id, imports_dir);
+    }
+
     let (headers, rows) = read_mapped_rows(file_path, &config.sheet_name)?;
     if rows.is_empty() {
         return Err(AppError::Validation("Tidak ada baris data untuk diimpor".to_string()));
@@ -960,6 +1043,107 @@ pub fn commit_import(
 }
 
 pub fn generate_import_template(mode: &str, dest_path: &str) -> AppResult<String> {
+    if mode == "bpk_lampiran" {
+        let sample_bpk = BpkLampiranReportData {
+            year_label: chrono::Datelike::year(&chrono::Local::now()).to_string(),
+            opd_name: "Badan Pengelolaan Keuangan dan Aset Daerah".to_string(),
+            period_label: "Tahun Berjalan".to_string(),
+            luar_daerah_rows: vec![BpkLampiran8aRow {
+                no: 1,
+                name_no_title: "BUDI SANTOSO".to_string(),
+                nip: "198501012010011001".to_string(),
+                position: "Analis Keuangan".to_string(),
+                grade: "III/c".to_string(),
+                purpose: "Koordinasi Penyusunan APBD".to_string(),
+                department_name: "Bidang Anggaran".to_string(),
+                sppd_number: "900/1/4.4.03/2026".to_string(),
+                sppd_date: "2026-02-02".to_string(),
+                destination: "Jakarta".to_string(),
+                destination_institution: "Kementerian Dalam Negeri".to_string(),
+                departure_date: "2026-02-03".to_string(),
+                return_date: "2026-02-05".to_string(),
+                duration_days: 3,
+                tbk_number: "00008".to_string(),
+                tbk_date: "2026-02-06".to_string(),
+                total_paid: 4_336_595,
+                daily_allowance: 1_590_000,
+                ticket_transport_cost: 2_151_395,
+                taxi_cost: 0,
+                lodging_cost: 595_200,
+                representation_cost: 0,
+                vehicle_rental_cost: 0,
+                hotel_name: "Hotel Contoh".to_string(),
+                hotel_bill_number: "INV-001".to_string(),
+                hotel_room_number: "401".to_string(),
+                hotel_checkin_date: "2026-02-03".to_string(),
+                hotel_checkout_date: "2026-02-05".to_string(),
+                dep_carrier: "Batik Air".to_string(),
+                dep_ticket_number: "1105694600".to_string(),
+                dep_flight_number: "ID 6825".to_string(),
+                dep_time: "11.45".to_string(),
+                dep_seat_number: "8C".to_string(),
+                dep_date: "2026-02-03".to_string(),
+                dep_origin: "Tanjungpinang".to_string(),
+                dep_destination: "Jakarta".to_string(),
+                dep_price: 1_165_067,
+                ret_carrier: "Batik Air".to_string(),
+                ret_ticket_number: "1106161984".to_string(),
+                ret_flight_number: "ID 6824".to_string(),
+                ret_time: "09.20".to_string(),
+                ret_seat_number: "18A".to_string(),
+                ret_date: "2026-02-05".to_string(),
+                ret_origin: "Jakarta".to_string(),
+                ret_destination: "Tanjungpinang".to_string(),
+                ret_price: 986_328,
+            }],
+            luar_daerah_total: 4_336_595,
+            lra_luar_daerah: 4_336_595,
+            selisih_luar_daerah: 0,
+            dalam_daerah_rows: vec![BpkLampiran8bRow {
+                no: 1,
+                name_no_title: "SITI AMINAH".to_string(),
+                nip: "199005122015032001".to_string(),
+                position: "Bendahara".to_string(),
+                grade: "III/b".to_string(),
+                purpose: "Monitoring Aset Daerah".to_string(),
+                sppd_number: "900/2/4.4.03/2026".to_string(),
+                sppd_date: "2026-02-10".to_string(),
+                destination: "Kecamatan Timur".to_string(),
+                departure_date: "2026-02-10".to_string(),
+                return_date: "2026-02-10".to_string(),
+                duration_days: 1,
+                tbk_number: "00012".to_string(),
+                tbk_date: "2026-02-11".to_string(),
+                total_paid: 250_000,
+                daily_allowance_per_day: 150_000,
+                daily_allowance: 150_000,
+                ticket_transport_cost: 100_000,
+                other_cost: 0,
+            }],
+            dalam_daerah_total: 250_000,
+            lra_dalam_daerah: 250_000,
+            selisih_dalam_daerah: 0,
+        };
+        let dummy_opd = OpdSettings {
+            opd_name: "Badan Pengelolaan Keuangan dan Aset Daerah".to_string(),
+            opd_short_name: "BKAD".to_string(),
+            address: String::new(),
+            city: "Tanjungpinang".to_string(),
+            phone: String::new(),
+            email: String::new(),
+            logo_path: None,
+            logo_data_url: None,
+            signer_name: String::new(),
+            signer_nip: String::new(),
+            signer_title: "Kepala BKAD".to_string(),
+            lra_luar_daerah: 4_336_595,
+            lra_dalam_daerah: 250_000,
+            updated_at: String::new(),
+        };
+        export_service::export_bpk_to_xlsx(&sample_bpk, &dummy_opd, dest_path)?;
+        return Ok(dest_path.to_string());
+    }
+
     let mut workbook = Workbook::new();
     let header_fmt = Format::new()
         .set_bold()
@@ -1058,4 +1242,998 @@ pub fn generate_import_template(mode: &str, dest_path: &str) -> AppResult<String
         .save(dest_path)
         .map_err(|e| AppError::Export(format!("Gagal menyimpan template Excel: {}", e)))?;
     Ok(dest_path.to_string())
+}
+
+// =========================================================================
+// BPK Lampiran 8a & 8b 2-Sheet Importer
+// =========================================================================
+
+fn bpk_clean_str(cell: Option<&Data>) -> String {
+    let Some(c) = cell else {
+        return String::new();
+    };
+    let s = cell_to_string(c);
+    let trimmed = s.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("null")
+        || trimmed == "-"
+    {
+        String::new()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn bpk_parse_money(cell: Option<&Data>) -> i64 {
+    let Some(c) = cell else {
+        return 0;
+    };
+    match c {
+        Data::Empty => 0,
+        Data::Float(f) => f.round() as i64,
+        Data::Int(i) => *i,
+        _ => {
+            let s = bpk_clean_str(Some(c));
+            if s.is_empty() {
+                return 0;
+            }
+            let digits: String = s
+                .chars()
+                .filter(|ch| ch.is_ascii_digit() || *ch == '-')
+                .collect();
+            digits.parse::<i64>().unwrap_or(0)
+        }
+    }
+}
+
+fn bpk_parse_date(
+    cell: Option<&Data>,
+    required: bool,
+    field_name: &str,
+) -> Result<String, String> {
+    let Some(c) = cell else {
+        return if required {
+            Err(format!("{} wajib diisi", field_name))
+        } else {
+            Ok(String::new())
+        };
+    };
+    match c {
+        Data::DateTime(dt) => {
+            let serial = dt.as_f64();
+            if serial > 20000.0 && serial < 100000.0 {
+                if let Some(base) = chrono::NaiveDate::from_ymd_opt(1899, 12, 30) {
+                    if let Some(d) =
+                        base.checked_add_signed(chrono::Duration::days(serial.floor() as i64))
+                    {
+                        return Ok(d.format("%Y-%m-%d").to_string());
+                    }
+                }
+            }
+            if required {
+                Err(format!("{} tidak valid", field_name))
+            } else {
+                Ok(String::new())
+            }
+        }
+        _ => {
+            let raw = bpk_clean_str(Some(c));
+            if raw.is_empty() {
+                if required {
+                    Err(format!("{} wajib diisi", field_name))
+                } else {
+                    Ok(String::new())
+                }
+            } else {
+                parse_flexible_date(&raw, field_name)
+                    .map(|d| d.format("%Y-%m-%d").to_string())
+                    .map_err(|e| e.to_string())
+            }
+        }
+    }
+}
+
+fn find_bpk_data_start(rows: &[&[Data]], default_start: usize) -> usize {
+    for (idx, row) in rows.iter().enumerate().take(20) {
+        let c0 = row.first().map(cell_to_string).unwrap_or_default();
+        let c1 = row.get(1).map(cell_to_string).unwrap_or_default();
+        let c2 = row.get(2).map(cell_to_string).unwrap_or_default();
+        if c0.trim() == "1" && c1.trim() == "2" && c2.trim() == "3" {
+            return idx + 1;
+        }
+    }
+    default_start
+}
+
+fn is_bpk_summary_row(row: &[Data]) -> bool {
+    for c in row.iter().take(15) {
+        let s = cell_to_string(c).trim().to_lowercase();
+        if s == "jumlah"
+            || s.starts_with("realisasi perjalanan dinas")
+            || s == "selisih"
+        {
+            return true;
+        }
+    }
+    false
+}
+
+struct PreparedBpkParticipant {
+    row_number: usize,
+    sheet_label: String,
+    emp_key: String,
+    existing_emp_id: Option<i64>,
+    name_no_title: String,
+    nip: Option<String>,
+    position: String,
+    grade: String,
+    department_name: Option<String>,
+    detail: TripParticipantDetailInput,
+}
+
+struct PreparedBpkTrip {
+    assignment_number: String,
+    assignment_date: String,
+    trip_type: String,
+    destination: String,
+    destination_institution: String,
+    purpose: String,
+    departure_date: String,
+    return_date: String,
+    duration_days: i64,
+    participants: Vec<PreparedBpkParticipant>,
+}
+
+fn parse_and_validate_bpk(
+    conn: &Connection,
+    file_path: &str,
+) -> AppResult<(
+    Vec<ImportRowError>,
+    Vec<ImportPreviewItem>,
+    Vec<PreparedBpkTrip>,
+    usize,
+)> {
+    let mut workbook = open_workbook_auto(file_path)
+        .map_err(|e| AppError::Excel(format!("Gagal membuka file Excel: {}", e)))?;
+    let sheet_names = workbook.sheet_names().to_vec();
+
+    let sheet_8a = sheet_names
+        .iter()
+        .find(|s| s.trim().eq_ignore_ascii_case("LAMPIRAN 8a"))
+        .cloned();
+    let sheet_8b = sheet_names
+        .iter()
+        .find(|s| s.trim().eq_ignore_ascii_case("Lampiran 8b"))
+        .cloned();
+
+    if sheet_8a.is_none() && sheet_8b.is_none() {
+        return Err(AppError::Excel(
+            "File Excel tidak memiliki sheet 'LAMPIRAN 8a' atau 'Lampiran 8b'".to_string(),
+        ));
+    }
+
+    let employees = load_employee_lookups(conn)?;
+    let mut emp_extra: HashMap<i64, String> = HashMap::new();
+    {
+        let mut stmt = conn.prepare("SELECT id, name_no_title FROM employees")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        for r in rows {
+            let (id, nnt) = r?;
+            emp_extra.insert(id, nnt);
+        }
+    }
+
+    let mut by_nip_norm: HashMap<String, i64> = HashMap::new();
+    let mut by_name_norm: HashMap<String, i64> = HashMap::new();
+    let mut emp_name_map: HashMap<i64, String> = HashMap::new();
+    for e in &employees {
+        emp_name_map.insert(e.id, e.name.clone());
+        if let Some(ref nip) = e.nip {
+            let norm = nip.replace(' ', "").trim().to_string();
+            if !norm.is_empty() {
+                by_nip_norm.insert(norm, e.id);
+            }
+        }
+        by_name_norm.insert(e.name.trim().to_lowercase(), e.id);
+        if let Some(nnt) = emp_extra.get(&e.id) {
+            let nnt_trim = nnt.trim().to_lowercase();
+            if !nnt_trim.is_empty() {
+                by_name_norm.entry(nnt_trim).or_insert(e.id);
+            }
+        }
+    }
+
+    let mut existing_trip_numbers: HashSet<String> = HashSet::new();
+    {
+        let mut stmt = conn.prepare("SELECT LOWER(TRIM(assignment_number)) FROM official_trips")?;
+        let db_nums = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for n in db_nums {
+            existing_trip_numbers.insert(n?);
+        }
+    }
+
+    let mut errors = Vec::new();
+    let mut preview_items = Vec::new();
+    let mut grouped_map: BTreeMap<String, PreparedBpkTrip> = BTreeMap::new();
+    let mut total_rows = 0usize;
+
+    // Parse Sheet 8a (Luar Daerah)
+    if let Some(ref s8a) = sheet_8a {
+        let range = workbook
+            .worksheet_range(s8a)
+            .map_err(|e| AppError::Excel(format!("Gagal membaca sheet '{}': {}", s8a, e)))?;
+        let all_rows: Vec<&[Data]> = range.rows().collect();
+        let start_idx = find_bpk_data_start(&all_rows, 8);
+
+        for (offset, row) in all_rows.iter().enumerate().skip(start_idx) {
+            if is_bpk_summary_row(row) {
+                break;
+            }
+            let excel_row = offset + 1;
+            let name_no_title = bpk_clean_str(row.get(1));
+            let nip_str = bpk_clean_str(row.get(2));
+            let position = bpk_clean_str(row.get(3));
+            let grade = bpk_clean_str(row.get(4));
+            let purpose = bpk_clean_str(row.get(5));
+            let dept_name = bpk_clean_str(row.get(6));
+            let sppd_number = bpk_clean_str(row.get(7));
+            let destination = bpk_clean_str(row.get(9));
+            let destination_institution = bpk_clean_str(row.get(10));
+
+            if name_no_title.is_empty() && purpose.is_empty() && sppd_number.is_empty() {
+                continue;
+            }
+            total_rows += 1;
+
+            let mut row_err = false;
+            if name_no_title.is_empty() {
+                errors.push(ImportRowError {
+                    row_number: excel_row,
+                    field: "8a: Nama Lengkap Tanpa Gelar".to_string(),
+                    message: "Nama peserta wajib diisi".to_string(),
+                });
+                row_err = true;
+            }
+            if purpose.is_empty() {
+                errors.push(ImportRowError {
+                    row_number: excel_row,
+                    field: "8a: Dalam Rangka".to_string(),
+                    message: "Uraian kegiatan/keperluan wajib diisi".to_string(),
+                });
+                row_err = true;
+            }
+            if destination.is_empty() {
+                errors.push(ImportRowError {
+                    row_number: excel_row,
+                    field: "8a: Daerah Tujuan".to_string(),
+                    message: "Daerah tujuan wajib diisi".to_string(),
+                });
+                row_err = true;
+            }
+
+            let dep_date = match bpk_parse_date(row.get(11), true, "8a: Tanggal Brgkt") {
+                Ok(d) => d,
+                Err(msg) => {
+                    errors.push(ImportRowError {
+                        row_number: excel_row,
+                        field: "8a: Brgkt".to_string(),
+                        message: msg,
+                    });
+                    row_err = true;
+                    String::new()
+                }
+            };
+            let ret_date = match bpk_parse_date(row.get(12), true, "8a: Tanggal Kmbli") {
+                Ok(d) => d,
+                Err(msg) => {
+                    errors.push(ImportRowError {
+                        row_number: excel_row,
+                        field: "8a: Kmbli".to_string(),
+                        message: msg,
+                    });
+                    row_err = true;
+                    String::new()
+                }
+            };
+            let sppd_date_parsed =
+                bpk_parse_date(row.get(8), false, "8a: Tanggal SPPD").unwrap_or_default();
+            let sppd_date = if sppd_date_parsed.is_empty() {
+                dep_date.clone()
+            } else {
+                sppd_date_parsed
+            };
+
+            let mut duration_days = 0i64;
+            if !dep_date.is_empty() && !ret_date.is_empty() {
+                if let (Ok(d1), Ok(d2)) = (
+                    chrono::NaiveDate::parse_from_str(&dep_date, "%Y-%m-%d"),
+                    chrono::NaiveDate::parse_from_str(&ret_date, "%Y-%m-%d"),
+                ) {
+                    match calculate_inclusive_days(d1, d2) {
+                        Ok(days) => duration_days = days,
+                        Err(e) => {
+                            errors.push(ImportRowError {
+                                row_number: excel_row,
+                                field: "8a: Tanggal Kembali".to_string(),
+                                message: e.to_string(),
+                            });
+                            row_err = true;
+                        }
+                    }
+                }
+            }
+
+            let assign_no = if sppd_number.is_empty() {
+                format!("BPK-8A-ROW-{}", excel_row)
+            } else {
+                sppd_number.clone()
+            };
+            if existing_trip_numbers.contains(&assign_no.to_lowercase()) {
+                errors.push(ImportRowError {
+                    row_number: excel_row,
+                    field: "8a: No. SPPD".to_string(),
+                    message: format!("Nomor SPPD/ST '{}' sudah ada di database", assign_no),
+                });
+                row_err = true;
+            }
+
+            let nip_norm = nip_str.replace(' ', "").trim().to_string();
+            let existing_emp_id = if !nip_norm.is_empty() {
+                by_nip_norm
+                    .get(&nip_norm)
+                    .copied()
+                    .or_else(|| by_name_norm.get(&name_no_title.to_lowercase()).copied())
+            } else {
+                by_name_norm.get(&name_no_title.to_lowercase()).copied()
+            };
+
+            let emp_key = if let Some(eid) = existing_emp_id {
+                format!("db:{}", eid)
+            } else if !nip_norm.is_empty() {
+                format!("new_nip:{}", nip_norm)
+            } else {
+                format!("new_name:{}", name_no_title.to_lowercase())
+            };
+
+            let emp_status_tag = if existing_emp_id.is_some() {
+                "Pegawai Terdaftar"
+            } else {
+                "Pegawai Baru (Otomatis)"
+            };
+
+            preview_items.push(ImportPreviewItem {
+                row_number: excel_row,
+                summary: format!(
+                    "[8a Luar Daerah] {} | {} ({}) -> {} ({} s.d. {})",
+                    assign_no,
+                    name_no_title,
+                    emp_status_tag,
+                    destination,
+                    format_dd_mm_yyyy(&dep_date),
+                    format_dd_mm_yyyy(&ret_date)
+                ),
+                status: if row_err { "error" } else { "valid" }.to_string(),
+            });
+
+            if row_err {
+                continue;
+            }
+
+            let detail = TripParticipantDetailInput {
+                employee_id: existing_emp_id.unwrap_or(0),
+                sppd_number: assign_no.clone(),
+                sppd_date: sppd_date.clone(),
+                tbk_number: bpk_clean_str(row.get(14)),
+                tbk_date: bpk_parse_date(row.get(15), false, "8a: Tanggal Bukti").unwrap_or_default(),
+                daily_allowance_per_day: 0,
+                daily_allowance: bpk_parse_money(row.get(17)),
+                ticket_transport_cost: bpk_parse_money(row.get(18)),
+                taxi_cost: bpk_parse_money(row.get(19)),
+                lodging_cost: bpk_parse_money(row.get(20)),
+                representation_cost: bpk_parse_money(row.get(21)),
+                vehicle_rental_cost: bpk_parse_money(row.get(22)),
+                other_cost: 0,
+                hotel_name: bpk_clean_str(row.get(23)),
+                hotel_bill_number: bpk_clean_str(row.get(24)),
+                hotel_room_number: bpk_clean_str(row.get(25)),
+                hotel_checkin_date: bpk_parse_date(row.get(26), false, "8a: Check In").unwrap_or_default(),
+                hotel_checkout_date: bpk_parse_date(row.get(27), false, "8a: Check Out").unwrap_or_default(),
+                dep_carrier: bpk_clean_str(row.get(28)),
+                dep_ticket_number: bpk_clean_str(row.get(29)),
+                dep_flight_number: bpk_clean_str(row.get(30)),
+                dep_time: bpk_clean_str(row.get(31)),
+                dep_seat_number: bpk_clean_str(row.get(32)),
+                dep_date: bpk_parse_date(row.get(33), false, "8a: Tgl Brgkt Tiket").unwrap_or_default(),
+                dep_origin: bpk_clean_str(row.get(34)),
+                dep_destination: bpk_clean_str(row.get(35)),
+                dep_price: bpk_parse_money(row.get(36)),
+                ret_carrier: bpk_clean_str(row.get(37)),
+                ret_ticket_number: bpk_clean_str(row.get(38)),
+                ret_flight_number: bpk_clean_str(row.get(39)),
+                ret_time: bpk_clean_str(row.get(40)),
+                ret_seat_number: bpk_clean_str(row.get(41)),
+                ret_date: bpk_parse_date(row.get(42), false, "8a: Tgl Kmbli Tiket").unwrap_or_default(),
+                ret_origin: bpk_clean_str(row.get(43)),
+                ret_destination: bpk_clean_str(row.get(44)),
+                ret_price: bpk_parse_money(row.get(45)),
+            };
+
+            let participant = PreparedBpkParticipant {
+                row_number: excel_row,
+                sheet_label: "LAMPIRAN 8a".to_string(),
+                emp_key,
+                existing_emp_id,
+                name_no_title,
+                nip: if nip_str.is_empty() { None } else { Some(nip_str) },
+                position,
+                grade,
+                department_name: if dept_name.is_empty() { None } else { Some(dept_name) },
+                detail,
+            };
+
+            let group_key = format!("luar_daerah::{}", assign_no.to_lowercase());
+            if let Some(existing) = grouped_map.get_mut(&group_key) {
+                if existing.departure_date != dep_date || existing.return_date != ret_date {
+                    errors.push(ImportRowError {
+                        row_number: excel_row,
+                        field: "8a: No. SPPD".to_string(),
+                        message: format!(
+                            "No. SPPD '{}' muncul lagi dengan tanggal berangkat/kembali berbeda",
+                            assign_no
+                        ),
+                    });
+                } else {
+                    existing.participants.push(participant);
+                }
+            } else {
+                grouped_map.insert(
+                    group_key,
+                    PreparedBpkTrip {
+                        assignment_number: assign_no,
+                        assignment_date: sppd_date,
+                        trip_type: "luar_daerah".to_string(),
+                        destination,
+                        destination_institution,
+                        purpose,
+                        departure_date: dep_date,
+                        return_date: ret_date,
+                        duration_days,
+                        participants: vec![participant],
+                    },
+                );
+            }
+        }
+    }
+
+    // Parse Sheet 8b (Dalam Daerah)
+    if let Some(ref s8b) = sheet_8b {
+        let range = workbook
+            .worksheet_range(s8b)
+            .map_err(|e| AppError::Excel(format!("Gagal membaca sheet '{}': {}", s8b, e)))?;
+        let all_rows: Vec<&[Data]> = range.rows().collect();
+        let start_idx = find_bpk_data_start(&all_rows, 10);
+
+        for (offset, row) in all_rows.iter().enumerate().skip(start_idx) {
+            if is_bpk_summary_row(row) {
+                break;
+            }
+            let excel_row = offset + 1;
+            let name_no_title = bpk_clean_str(row.get(1));
+            let nip_str = bpk_clean_str(row.get(2));
+            let position = bpk_clean_str(row.get(3));
+            let grade = bpk_clean_str(row.get(4));
+            let purpose = bpk_clean_str(row.get(5));
+            let sppd_number = bpk_clean_str(row.get(6));
+            let destination = bpk_clean_str(row.get(8));
+
+            if name_no_title.is_empty() && purpose.is_empty() && sppd_number.is_empty() {
+                continue;
+            }
+            total_rows += 1;
+
+            let mut row_err = false;
+            if name_no_title.is_empty() {
+                errors.push(ImportRowError {
+                    row_number: excel_row,
+                    field: "8b: Nama Lengkap Tanpa Gelar".to_string(),
+                    message: "Nama peserta wajib diisi".to_string(),
+                });
+                row_err = true;
+            }
+            if purpose.is_empty() {
+                errors.push(ImportRowError {
+                    row_number: excel_row,
+                    field: "8b: Keperluan / Dalam Rangka".to_string(),
+                    message: "Keperluan perjalanan wajib diisi".to_string(),
+                });
+                row_err = true;
+            }
+            if destination.is_empty() {
+                errors.push(ImportRowError {
+                    row_number: excel_row,
+                    field: "8b: Tempat Tujuan".to_string(),
+                    message: "Tempat tujuan wajib diisi".to_string(),
+                });
+                row_err = true;
+            }
+
+            let dep_date = match bpk_parse_date(row.get(9), true, "8b: Tanggal Berangkat") {
+                Ok(d) => d,
+                Err(msg) => {
+                    errors.push(ImportRowError {
+                        row_number: excel_row,
+                        field: "8b: Berangkat".to_string(),
+                        message: msg,
+                    });
+                    row_err = true;
+                    String::new()
+                }
+            };
+            let ret_date = match bpk_parse_date(row.get(10), true, "8b: Tanggal Kembali") {
+                Ok(d) => d,
+                Err(msg) => {
+                    errors.push(ImportRowError {
+                        row_number: excel_row,
+                        field: "8b: Kembali".to_string(),
+                        message: msg,
+                    });
+                    row_err = true;
+                    String::new()
+                }
+            };
+            let sppd_date_parsed =
+                bpk_parse_date(row.get(7), false, "8b: Tanggal SPPD").unwrap_or_default();
+            let sppd_date = if sppd_date_parsed.is_empty() {
+                dep_date.clone()
+            } else {
+                sppd_date_parsed
+            };
+
+            let mut duration_days = 0i64;
+            if !dep_date.is_empty() && !ret_date.is_empty() {
+                if let (Ok(d1), Ok(d2)) = (
+                    chrono::NaiveDate::parse_from_str(&dep_date, "%Y-%m-%d"),
+                    chrono::NaiveDate::parse_from_str(&ret_date, "%Y-%m-%d"),
+                ) {
+                    match calculate_inclusive_days(d1, d2) {
+                        Ok(days) => duration_days = days,
+                        Err(e) => {
+                            errors.push(ImportRowError {
+                                row_number: excel_row,
+                                field: "8b: Tanggal Kembali".to_string(),
+                                message: e.to_string(),
+                            });
+                            row_err = true;
+                        }
+                    }
+                }
+            }
+
+            let assign_no = if sppd_number.is_empty() {
+                format!("BPK-8B-ROW-{}", excel_row)
+            } else {
+                sppd_number.clone()
+            };
+            if existing_trip_numbers.contains(&assign_no.to_lowercase()) {
+                errors.push(ImportRowError {
+                    row_number: excel_row,
+                    field: "8b: No. SPPD".to_string(),
+                    message: format!("Nomor SPPD/ST '{}' sudah ada di database", assign_no),
+                });
+                row_err = true;
+            }
+
+            let nip_norm = nip_str.replace(' ', "").trim().to_string();
+            let existing_emp_id = if !nip_norm.is_empty() {
+                by_nip_norm
+                    .get(&nip_norm)
+                    .copied()
+                    .or_else(|| by_name_norm.get(&name_no_title.to_lowercase()).copied())
+            } else {
+                by_name_norm.get(&name_no_title.to_lowercase()).copied()
+            };
+
+            let emp_key = if let Some(eid) = existing_emp_id {
+                format!("db:{}", eid)
+            } else if !nip_norm.is_empty() {
+                format!("new_nip:{}", nip_norm)
+            } else {
+                format!("new_name:{}", name_no_title.to_lowercase())
+            };
+
+            let emp_status_tag = if existing_emp_id.is_some() {
+                "Pegawai Terdaftar"
+            } else {
+                "Pegawai Baru (Otomatis)"
+            };
+
+            preview_items.push(ImportPreviewItem {
+                row_number: excel_row,
+                summary: format!(
+                    "[8b Dalam Daerah] {} | {} ({}) -> {} ({} s.d. {})",
+                    assign_no,
+                    name_no_title,
+                    emp_status_tag,
+                    destination,
+                    format_dd_mm_yyyy(&dep_date),
+                    format_dd_mm_yyyy(&ret_date)
+                ),
+                status: if row_err { "error" } else { "valid" }.to_string(),
+            });
+
+            if row_err {
+                continue;
+            }
+
+            let per_day = bpk_parse_money(row.get(15));
+            let total_daily_raw = bpk_parse_money(row.get(16));
+            let daily_allowance = if total_daily_raw > 0 {
+                total_daily_raw
+            } else {
+                per_day * duration_days.max(1)
+            };
+
+            let detail = TripParticipantDetailInput {
+                employee_id: existing_emp_id.unwrap_or(0),
+                sppd_number: assign_no.clone(),
+                sppd_date: sppd_date.clone(),
+                tbk_number: bpk_clean_str(row.get(12)),
+                tbk_date: bpk_parse_date(row.get(13), false, "8b: Tanggal Bukti").unwrap_or_default(),
+                daily_allowance_per_day: per_day,
+                daily_allowance,
+                ticket_transport_cost: bpk_parse_money(row.get(17)),
+                other_cost: bpk_parse_money(row.get(18)),
+                ..Default::default()
+            };
+
+            let participant = PreparedBpkParticipant {
+                row_number: excel_row,
+                sheet_label: "Lampiran 8b".to_string(),
+                emp_key,
+                existing_emp_id,
+                name_no_title,
+                nip: if nip_str.is_empty() { None } else { Some(nip_str) },
+                position,
+                grade,
+                department_name: None,
+                detail,
+            };
+
+            let group_key = format!("dalam_daerah::{}", assign_no.to_lowercase());
+            if let Some(existing) = grouped_map.get_mut(&group_key) {
+                if existing.departure_date != dep_date || existing.return_date != ret_date {
+                    errors.push(ImportRowError {
+                        row_number: excel_row,
+                        field: "8b: No. SPPD".to_string(),
+                        message: format!(
+                            "No. SPPD '{}' muncul lagi dengan tanggal berangkat/kembali berbeda",
+                            assign_no
+                        ),
+                    });
+                } else {
+                    existing.participants.push(participant);
+                }
+            } else {
+                grouped_map.insert(
+                    group_key,
+                    PreparedBpkTrip {
+                        assignment_number: assign_no,
+                        assignment_date: sppd_date,
+                        trip_type: "dalam_daerah".to_string(),
+                        destination,
+                        destination_institution: String::new(),
+                        purpose,
+                        departure_date: dep_date,
+                        return_date: ret_date,
+                        duration_days,
+                        participants: vec![participant],
+                    },
+                );
+            }
+        }
+    }
+
+    let grouped: Vec<PreparedBpkTrip> = grouped_map.into_values().collect();
+
+    // Check employee overlaps against DB and within this batch
+    let mut db_stmt = conn.prepare(
+        "SELECT ot.assignment_number, ot.departure_date, ot.return_date
+         FROM trip_participants tp
+         JOIN official_trips ot ON ot.id = tp.official_trip_id
+         WHERE tp.employee_id = ?1 AND ot.deleted_at IS NULL
+           AND ot.departure_date <= ?3 AND ot.return_date >= ?2",
+    )?;
+    let mut batch_ranges: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
+
+    for trip in &grouped {
+        for p in &trip.participants {
+            if let Some(eid) = p.existing_emp_id {
+                let conflicts: Vec<(String, String, String)> = db_stmt
+                    .query_map(params![eid, trip.departure_date, trip.return_date], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })?
+                    .filter_map(Result::ok)
+                    .collect();
+                for (c_no, c_dep, c_ret) in conflicts {
+                    errors.push(ImportRowError {
+                        row_number: p.row_number,
+                        field: format!("{}: Jadwal Tumpang Tindih", p.sheet_label),
+                        message: format!(
+                            "{} pada SPPD '{}' ({} s.d. {}) bentrok dengan ST '{}' ({} s.d. {}) di database",
+                            p.name_no_title,
+                            trip.assignment_number,
+                            format_dd_mm_yyyy(&trip.departure_date),
+                            format_dd_mm_yyyy(&trip.return_date),
+                            c_no,
+                            format_dd_mm_yyyy(&c_dep),
+                            format_dd_mm_yyyy(&c_ret)
+                        ),
+                    });
+                }
+            }
+            let entry = batch_ranges.entry(p.emp_key.clone()).or_default();
+            for (prev_no, prev_dep, prev_ret) in entry.iter() {
+                if *prev_dep <= trip.return_date && *prev_ret >= trip.departure_date {
+                    errors.push(ImportRowError {
+                        row_number: p.row_number,
+                        field: format!("{}: Jadwal Tumpang Tindih", p.sheet_label),
+                        message: format!(
+                            "{} memiliki tanggal bentrok antara '{}' ({} s.d. {}) dan '{}' ({} s.d. {})",
+                            p.name_no_title,
+                            prev_no,
+                            format_dd_mm_yyyy(prev_dep),
+                            format_dd_mm_yyyy(prev_ret),
+                            trip.assignment_number,
+                            format_dd_mm_yyyy(&trip.departure_date),
+                            format_dd_mm_yyyy(&trip.return_date)
+                        ),
+                    });
+                }
+            }
+            entry.push((
+                trip.assignment_number.clone(),
+                trip.departure_date.clone(),
+                trip.return_date.clone(),
+            ));
+        }
+    }
+
+    Ok((errors, preview_items, grouped, total_rows))
+}
+
+fn preview_bpk_import(conn: &Connection, file_path: &str) -> AppResult<ImportPreviewResult> {
+    let (errors, preview_items, grouped, total_rows) = parse_and_validate_bpk(conn, file_path)?;
+    let error_count = errors.len();
+    let invalid_rows: HashSet<usize> = errors.iter().map(|e| e.row_number).collect();
+    let valid_count = total_rows.saturating_sub(invalid_rows.len());
+
+    Ok(ImportPreviewResult {
+        mode: "bpk_lampiran".to_string(),
+        total_rows,
+        valid_count,
+        error_count,
+        ambiguous_count: 0,
+        preview_items,
+        errors,
+        ambiguous_matches: Vec::new(),
+        grouped_trip_count: grouped.len(),
+    })
+}
+
+fn commit_bpk_import(
+    conn: &mut Connection,
+    file_path: &str,
+    user_id: Option<i64>,
+    imports_dir: &Path,
+) -> AppResult<ImportCommitResult> {
+    let (errors, _, grouped, _) = parse_and_validate_bpk(conn, file_path)?;
+    if !errors.is_empty() {
+        let err_path = write_error_report(&errors, imports_dir)?;
+        return Err(AppError::Validation(format!(
+            "Terdapat {} kesalahan validasi pada file Lampiran 8a/8b. Laporan error disimpan di: {}",
+            errors.len(),
+            err_path
+        )));
+    }
+    if grouped.is_empty() {
+        return Err(AppError::Validation(
+            "Tidak ada baris data perjalanan pada sheet LAMPIRAN 8a / Lampiran 8b".to_string(),
+        ));
+    }
+
+    let now = now_iso();
+    let tx = conn.transaction()?;
+
+    let mut dept_cache: HashMap<String, i64> = HashMap::new();
+    {
+        let mut stmt = tx.prepare("SELECT id, LOWER(TRIM(name)) FROM departments")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        for r in rows {
+            let (id, name) = r?;
+            dept_cache.insert(name, id);
+        }
+    }
+
+    let mut new_emp_cache: HashMap<String, i64> = HashMap::new();
+    let mut imported_trips = 0usize;
+    let mut participant_links = 0usize;
+
+    for trip in grouped {
+        tx.execute(
+            "INSERT INTO official_trips (
+                assignment_number, assignment_date, trip_type, destination, destination_institution, purpose,
+                departure_date, return_date, duration_days, notes, created_by, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'Impor Lampiran 8a/8b', ?10, ?11, ?11)",
+            params![
+                trip.assignment_number,
+                trip.assignment_date,
+                trip.trip_type,
+                trip.destination,
+                trip.destination_institution,
+                trip.purpose,
+                trip.departure_date,
+                trip.return_date,
+                trip.duration_days,
+                user_id,
+                now
+            ],
+        )?;
+        let trip_id = tx.last_insert_rowid();
+
+        let mut seen_emp_in_trip = HashSet::new();
+        for p in trip.participants {
+            let dept_id = if let Some(ref dname) = p.department_name {
+                let dkey = dname.trim().to_lowercase();
+                if let Some(&id) = dept_cache.get(&dkey) {
+                    Some(id)
+                } else {
+                    tx.execute(
+                        "INSERT INTO departments (name, description, is_active, created_at, updated_at)
+                         VALUES (?1, '', 1, ?2, ?2)",
+                        params![dname.trim(), now],
+                    )?;
+                    let id = tx.last_insert_rowid();
+                    dept_cache.insert(dkey, id);
+                    Some(id)
+                }
+            } else {
+                None
+            };
+
+            let emp_id = if let Some(eid) = p.existing_emp_id {
+                eid
+            } else if let Some(&cached_id) = new_emp_cache.get(&p.emp_key) {
+                cached_id
+            } else {
+                tx.execute(
+                    "INSERT INTO employees (nip, name, name_no_title, position, rank, grade, department_id, is_active, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, '', ?5, ?6, 1, ?7, ?7)",
+                    params![
+                        p.nip,
+                        p.name_no_title,
+                        p.name_no_title,
+                        p.position,
+                        p.grade,
+                        dept_id,
+                        now
+                    ],
+                )?;
+                let eid = tx.last_insert_rowid();
+                new_emp_cache.insert(p.emp_key.clone(), eid);
+                eid
+            };
+
+            if !seen_emp_in_trip.insert(emp_id) {
+                continue;
+            }
+
+            let d = &p.detail;
+            let (daily_allowance, total_paid) = if trip.trip_type == "dalam_daerah" {
+                let da = if d.daily_allowance > 0 {
+                    d.daily_allowance
+                } else {
+                    d.daily_allowance_per_day * trip.duration_days
+                };
+                let total = da + d.ticket_transport_cost + d.other_cost;
+                (da, total)
+            } else {
+                let total = d.daily_allowance
+                    + d.ticket_transport_cost
+                    + d.taxi_cost
+                    + d.lodging_cost
+                    + d.representation_cost
+                    + d.vehicle_rental_cost;
+                (d.daily_allowance, total)
+            };
+
+            tx.execute(
+                "INSERT INTO trip_participants (
+                    official_trip_id, employee_id, created_at,
+                    sppd_number, sppd_date, tbk_number, tbk_date,
+                    daily_allowance_per_day, daily_allowance, ticket_transport_cost,
+                    taxi_cost, lodging_cost, representation_cost, vehicle_rental_cost,
+                    other_cost, total_paid,
+                    hotel_name, hotel_bill_number, hotel_room_number, hotel_checkin_date, hotel_checkout_date,
+                    dep_carrier, dep_ticket_number, dep_flight_number, dep_time, dep_seat_number,
+                    dep_date, dep_origin, dep_destination, dep_price,
+                    ret_carrier, ret_ticket_number, ret_flight_number, ret_time, ret_seat_number,
+                    ret_date, ret_origin, ret_destination, ret_price
+                ) VALUES (
+                    ?1, ?2, ?3,
+                    ?4, ?5, ?6, ?7,
+                    ?8, ?9, ?10,
+                    ?11, ?12, ?13, ?14,
+                    ?15, ?16,
+                    ?17, ?18, ?19, ?20, ?21,
+                    ?22, ?23, ?24, ?25, ?26,
+                    ?27, ?28, ?29, ?30,
+                    ?31, ?32, ?33, ?34, ?35,
+                    ?36, ?37, ?38, ?39
+                )",
+                params![
+                    trip_id,
+                    emp_id,
+                    now,
+                    d.sppd_number.trim(),
+                    d.sppd_date.trim(),
+                    d.tbk_number.trim(),
+                    d.tbk_date.trim(),
+                    d.daily_allowance_per_day,
+                    daily_allowance,
+                    d.ticket_transport_cost,
+                    d.taxi_cost,
+                    d.lodging_cost,
+                    d.representation_cost,
+                    d.vehicle_rental_cost,
+                    d.other_cost,
+                    total_paid,
+                    d.hotel_name.trim(),
+                    d.hotel_bill_number.trim(),
+                    d.hotel_room_number.trim(),
+                    d.hotel_checkin_date.trim(),
+                    d.hotel_checkout_date.trim(),
+                    d.dep_carrier.trim(),
+                    d.dep_ticket_number.trim(),
+                    d.dep_flight_number.trim(),
+                    d.dep_time.trim(),
+                    d.dep_seat_number.trim(),
+                    d.dep_date.trim(),
+                    d.dep_origin.trim(),
+                    d.dep_destination.trim(),
+                    d.dep_price,
+                    d.ret_carrier.trim(),
+                    d.ret_ticket_number.trim(),
+                    d.ret_flight_number.trim(),
+                    d.ret_time.trim(),
+                    d.ret_seat_number.trim(),
+                    d.ret_date.trim(),
+                    d.ret_origin.trim(),
+                    d.ret_destination.trim(),
+                    d.ret_price
+                ],
+            )?;
+            participant_links += 1;
+        }
+        imported_trips += 1;
+    }
+
+    log_activity(
+        &tx,
+        user_id,
+        "IMPORT_BPK_LAMPIRAN",
+        "official_trips",
+        None,
+        &format!(
+            "Mengimpor {} perjalanan ({} baris peserta) dari Rekap Lampiran 8a & 8b",
+            imported_trips, participant_links
+        ),
+    )?;
+    tx.commit()?;
+
+    Ok(ImportCommitResult {
+        mode: "bpk_lampiran".to_string(),
+        imported_count: imported_trips,
+        participant_links_created: participant_links,
+        error_report_path: None,
+    })
 }

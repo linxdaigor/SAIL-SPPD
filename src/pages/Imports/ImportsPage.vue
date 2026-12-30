@@ -22,7 +22,7 @@ import type {
 
 const toast = useToast();
 
-const mode = ref<"employees" | "trips">("trips");
+const mode = ref<"bpk_lampiran" | "employees" | "trips">("bpk_lampiran");
 const filePath = ref("");
 const workbookInfo = ref<ExcelWorkbookInfo | null>(null);
 const selectedSheet = ref("");
@@ -66,7 +66,12 @@ function resetStateForMode() {
   commitResult.value = null;
   Object.keys(mapping).forEach((k) => delete mapping[k]);
   Object.keys(resolutions).forEach((k) => delete resolutions[k]);
-  if (sheetPreview.value) {
+  if (mode.value === "bpk_lampiran") {
+    sheetPreview.value = null;
+    if (filePath.value) {
+      runValidationPreview();
+    }
+  } else if (sheetPreview.value) {
     autoMapHeaders(sheetPreview.value.headers);
   }
 }
@@ -90,9 +95,11 @@ function autoMapHeaders(headers: string[]) {
 
 async function downloadTemplate() {
   const defaultName =
-    mode.value === "employees"
-      ? "template_impor_pegawai.xlsx"
-      : "template_impor_surat_tugas.xlsx";
+    mode.value === "bpk_lampiran"
+      ? "rekap_perjalanan_dinas_lampiran_8a_8b.xlsx"
+      : mode.value === "employees"
+        ? "template_impor_pegawai.xlsx"
+        : "template_impor_surat_tugas.xlsx";
   const dest = await save({
     title: "Simpan Template Excel Standar",
     defaultPath: defaultName,
@@ -122,7 +129,12 @@ async function pickExcelFile() {
     filePath.value = selected;
     workbookInfo.value = await api.inspectExcel(selected);
     selectedSheet.value = workbookInfo.value.sheetNames[0];
-    await loadSheetPreview();
+    if (mode.value === "bpk_lampiran") {
+      sheetPreview.value = null;
+      await runValidationPreview();
+    } else {
+      await loadSheetPreview();
+    }
   } catch (err) {
     toast.error("Gagal membaca Excel", extractErrorMessage(err));
   } finally {
@@ -132,6 +144,10 @@ async function pickExcelFile() {
 
 async function loadSheetPreview() {
   if (!filePath.value || !selectedSheet.value) return;
+  if (mode.value === "bpk_lampiran") {
+    await runValidationPreview();
+    return;
+  }
   busy.value = true;
   importPreview.value = null;
   commitResult.value = null;
@@ -149,13 +165,13 @@ async function loadSheetPreview() {
 }
 
 async function runValidationPreview() {
-  if (!filePath.value || !selectedSheet.value) return;
+  if (!filePath.value || (mode.value !== "bpk_lampiran" && !selectedSheet.value)) return;
   busy.value = true;
   commitResult.value = null;
   try {
     importPreview.value = await api.previewImport(filePath.value, {
       mode: mode.value,
-      sheetName: selectedSheet.value,
+      sheetName: selectedSheet.value || "LAMPIRAN 8a",
       mapping: { ...mapping },
       resolutions: { ...resolutions },
     });
@@ -167,12 +183,12 @@ async function runValidationPreview() {
 }
 
 async function runCommitImport() {
-  if (!filePath.value || !selectedSheet.value) return;
+  if (!filePath.value || (mode.value !== "bpk_lampiran" && !selectedSheet.value)) return;
   busy.value = true;
   try {
     const res = await api.commitImport(filePath.value, {
       mode: mode.value,
-      sheetName: selectedSheet.value,
+      sheetName: selectedSheet.value || "LAMPIRAN 8a",
       mapping: { ...mapping },
       resolutions: { ...resolutions },
     });
@@ -208,7 +224,7 @@ async function runCommitImport() {
           @click="downloadTemplate"
         >
           <Download class="h-4 w-4 text-brand-700" />
-          Unduh Template {{ mode === "employees" ? "Pegawai" : "Surat Tugas" }}
+          Unduh Template {{ mode === "bpk_lampiran" ? "Lampiran 8a & 8b" : mode === "employees" ? "Pegawai" : "Surat Tugas" }}
         </button>
       </div>
 
@@ -222,7 +238,8 @@ async function runCommitImport() {
               class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
               @change="resetStateForMode"
             >
-              <option value="trips">Surat Tugas & Peserta</option>
+              <option value="bpk_lampiran">Rekap Lampiran 8a &amp; 8b (BPK — 2 Sheet)</option>
+              <option value="trips">Surat Tugas &amp; Peserta</option>
               <option value="employees">Master Pegawai</option>
             </select>
           </div>
@@ -250,7 +267,7 @@ async function runCommitImport() {
           </div>
         </div>
 
-        <div v-if="workbookInfo" class="flex flex-wrap items-center gap-3 border-t border-slate-100 pt-3">
+        <div v-if="workbookInfo && mode !== 'bpk_lampiran'" class="flex flex-wrap items-center gap-3 border-t border-slate-100 pt-3">
           <label class="text-xs font-semibold text-slate-700">Pilih Sheet:</label>
           <select
             v-model="selectedSheet"
@@ -263,11 +280,26 @@ async function runCommitImport() {
             Ditemukan {{ sheetPreview.totalRows }} baris data ({{ sheetPreview.headers.length }} kolom)
           </span>
         </div>
+
+        <div v-if="workbookInfo && mode === 'bpk_lampiran'" class="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3 text-xs">
+          <span class="text-slate-600">
+            Sheet ditemukan: <strong>{{ workbookInfo.sheetNames.join(", ") }}</strong>. Sistem otomatis membaca <strong>LAMPIRAN 8a</strong> &amp; <strong>Lampiran 8b</strong> beserta rincian biaya, hotel, tiket, dan pegawai baru.
+          </span>
+          <button
+            type="button"
+            :disabled="busy"
+            class="inline-flex items-center gap-2 rounded-lg bg-brand-700 px-4 py-2 text-xs font-semibold text-white hover:bg-brand-800 disabled:opacity-60"
+            @click="runValidationPreview"
+          >
+            <FileSpreadsheet class="h-4 w-4" />
+            Validasi Ulang Lampiran 8a &amp; 8b
+          </button>
+        </div>
       </div>
 
       <!-- Step 2: Column Mapping -->
       <div
-        v-if="sheetPreview"
+        v-if="sheetPreview && mode !== 'bpk_lampiran'"
         class="rounded-xl border border-slate-200 bg-white p-5 shadow-sm space-y-4"
       >
         <div class="flex items-center justify-between">
@@ -328,7 +360,7 @@ async function runCommitImport() {
             <span class="inline-flex items-center gap-1 font-semibold text-rose-700">
               <XCircle class="h-4 w-4" /> Error: {{ importPreview.errorCount }}
             </span>
-            <span v-if="mode === 'trips'" class="rounded-full bg-brand-50 px-2.5 py-0.5 font-semibold text-brand-700">
+            <span v-if="mode === 'trips' || mode === 'bpk_lampiran'" class="rounded-full bg-brand-50 px-2.5 py-0.5 font-semibold text-brand-700">
               Terkelompok: {{ importPreview.groupedTripCount }} Surat Tugas unik
             </span>
           </div>

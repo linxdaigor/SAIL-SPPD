@@ -4,8 +4,10 @@ import { save } from "@tauri-apps/plugin-dialog";
 import { FileSpreadsheet, FileText, FileDown, RefreshCw } from "lucide-vue-next";
 import maskotMemeriksa from "@/assets/brand/maskot-memeriksa.png";
 import AppLayout from "@/layouts/AppLayout.vue";
+import DateInput from "@/components/ui/DateInput.vue";
 import { api, extractErrorMessage } from "@/services/api";
 import { useToast } from "@/composables/useToast";
+import { formatDateDDMMYYYY } from "@/utils/date";
 import type {
   BpkLampiranReportData,
   Department,
@@ -17,6 +19,8 @@ const toast = useToast();
 
 const reportTypes = [
   { value: "rekap_bpk", label: "Template Rekap Belanja Perjadin (Lampiran 8a & 8b — 2 Sheet/2 PDF)" },
+  { value: "destination_recap", label: "Rekap Tujuan Perjalanan Dinas (Jumlah Kunjungan)" },
+  { value: "destination_employee_detail", label: "Rekap Detail per Bulan, Tujuan & Nama Pegawai" },
   { value: "employee_history", label: "Riwayat Perjalanan per Pegawai" },
   { value: "employee_trip_count", label: "Rekap Perjalanan per Pegawai (Dalam & Luar Daerah)" },
   { value: "all_trips", label: "Seluruh Surat Tugas" },
@@ -67,13 +71,7 @@ function orNull(s: string): string {
 }
 
 function formatShortDate(iso: string): string {
-  const t = (iso || "").trim();
-  if (!t) return "null";
-  const parts = t.split("-");
-  if (parts.length === 3) {
-    return `${parts[2]}/${parts[1]}/${parts[0].slice(2)}`;
-  }
-  return t;
+  return formatDateDDMMYYYY(iso, "null");
 }
 
 async function loadMasterOptions() {
@@ -295,22 +293,20 @@ onMounted(async () => {
         </div>
         <div>
           <label class="mb-1 block text-xs font-semibold text-slate-700">Dari Tanggal</label>
-          <input
+          <DateInput
             v-model="filter.startDate"
-            type="date"
-            class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
             @change="generatePreview"
           />
         </div>
         <div>
           <label class="mb-1 block text-xs font-semibold text-slate-700">Sampai Tanggal</label>
           <div class="flex gap-2">
-            <input
-              v-model="filter.endDate"
-              type="date"
-              class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-              @change="generatePreview"
-            />
+            <div class="flex-1">
+              <DateInput
+                v-model="filter.endDate"
+                @change="generatePreview"
+              />
+            </div>
             <button
               type="button"
               title="Muat Ulang"

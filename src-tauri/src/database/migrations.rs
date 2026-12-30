@@ -2,6 +2,7 @@ use rusqlite::{params, Connection};
 
 use crate::database::schema::{
     MIGRATION_001_NAME, MIGRATION_001_SQL, MIGRATION_002_NAME, MIGRATION_002_SQL,
+    MIGRATION_003_NAME, MIGRATION_003_SQL,
 };
 use crate::error::AppResult;
 use crate::utils::{date::now_iso, password::hash_password};
@@ -59,6 +60,23 @@ pub fn run_migrations(conn: &mut Connection) -> AppResult<()> {
         tx.execute(
             "INSERT INTO schema_migrations (version, name, applied_at) VALUES (2, ?1, ?2)",
             params![MIGRATION_002_NAME, now],
+        )?;
+        tx.commit()?;
+    }
+
+    let m3_applied: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 3)",
+        [],
+        |row| row.get(0),
+    )?;
+
+    if !m3_applied {
+        let tx = conn.transaction()?;
+        tx.execute_batch(MIGRATION_003_SQL)?;
+        let now = now_iso();
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (3, ?1, ?2)",
+            params![MIGRATION_003_NAME, now],
         )?;
         tx.commit()?;
     }

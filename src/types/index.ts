@@ -483,3 +483,38 @@ export interface RestoreResult {
   employeeCount: number;
   tripCount: number;
 }
+
+export interface TripEvidenceItem {
+  id: number;
+  officialTripId: number | null;
+  assignmentNumber: string | null;
+  destination: string | null;
+  departureDate: string | null;
+  returnDate: string | null;
+  title: string;
+  originalFileName: string;
+  fileSizeBytes: number;
+  notes: string;
+  uploadedByName: string | null;
+  createdAt: string;
+}
+
+export interface UploadEvidenceInput {
+  officialTripId: number | null;
+  title: string;
+  sourcePath: string;
+  notes: string;
+}
+
+export interface EvidencePdfPayload {
+  id: number;
+  title: string;
+  originalFileName: string;
+  fileSizeBytes: number;
+  dataBase64: string;
+}
+
+export interface PdfFileInspection {
+  fileName: string;
+  fileSizeBytes: number;
+}

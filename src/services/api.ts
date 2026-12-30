@@ -23,8 +23,12 @@ import type {
   ReportTableData,
   RestoreResult,
   SaveTripResult,
+  TripEvidenceItem,
   TripInput,
   TripOverlapWarning,
+  UploadEvidenceInput,
+  EvidencePdfPayload,
+  PdfFileInspection,
   UserInfo,
 } from "@/types";
 
@@ -167,6 +171,22 @@ export const api = {
   ) => call<ImportCommitResult>("commit_import", { filePath, config }),
   generateImportTemplate: (mode: string, destPath: string) =>
     call<string>("generate_import_template", { mode, destPath }),
+
+  // Evidence PDF
+  inspectEvidencePdf: (sourcePath: string) =>
+    call<PdfFileInspection>("inspect_evidence_pdf", { sourcePath }),
+  listEvidences: (filter?: { search?: string; tripId?: number | null }) =>
+    call<TripEvidenceItem[]>("list_evidences", {
+      search: filter?.search ?? null,
+      tripId: filter?.tripId ?? null,
+    }),
+  uploadEvidence: (input: UploadEvidenceInput) =>
+    call<TripEvidenceItem>("upload_evidence", { input }),
+  getEvidencePdfData: (id: number) =>
+    call<EvidencePdfPayload>("get_evidence_pdf_data", { id }),
+  exportEvidenceCopy: (id: number, destPath: string) =>
+    call<string>("export_evidence_copy", { id, destPath }),
+  deleteEvidence: (id: number) => call<void>("delete_evidence", { id }),
 
   // Backup & Restore
   createBackup: (destPath?: string) =>

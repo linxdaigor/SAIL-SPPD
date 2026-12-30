@@ -89,6 +89,13 @@ pub fn run() {
             commands::import::preview_import,
             commands::import::commit_import,
             commands::import::generate_import_template,
+            // Evidence PDF
+            commands::evidence::inspect_evidence_pdf,
+            commands::evidence::list_evidences,
+            commands::evidence::upload_evidence,
+            commands::evidence::get_evidence_pdf_data,
+            commands::evidence::export_evidence_copy,
+            commands::evidence::delete_evidence,
             // Backup & Restore
             commands::backup::create_backup,
             commands::backup::list_backups,

@@ -18,6 +18,7 @@ import AppLayout from "@/layouts/AppLayout.vue";
 import { api, extractErrorMessage } from "@/services/api";
 import { useAuth } from "@/composables/useAuth";
 import { useToast } from "@/composables/useToast";
+import { formatDateTimeDDMMYYYY } from "@/utils/date";
 import type {
   ActivityLogItem,
   AppPathsInfo,
@@ -607,7 +608,7 @@ onMounted(loadAll);
               </tr>
               <tr v-for="b in backups" :key="b.filePath">
                 <td class="px-4 py-2.5 font-semibold text-slate-800">{{ b.fileName }}</td>
-                <td class="px-4 py-2.5 text-slate-600">{{ b.createdAt }}</td>
+                <td class="px-4 py-2.5 text-slate-600">{{ formatDateTimeDDMMYYYY(b.createdAt) }}</td>
                 <td class="px-4 py-2.5 text-right text-slate-600">{{ formatBytes(b.sizeBytes) }}</td>
                 <td class="px-4 py-2.5 text-right">
                   <button
@@ -719,7 +720,7 @@ onMounted(loadAll);
                 </td>
               </tr>
               <tr v-for="l in logs" :key="l.id">
-                <td class="px-4 py-2.5 whitespace-nowrap text-slate-500">{{ l.createdAt }}</td>
+                <td class="px-4 py-2.5 whitespace-nowrap text-slate-500">{{ formatDateTimeDDMMYYYY(l.createdAt) }}</td>
                 <td class="px-4 py-2.5 font-medium text-slate-800">{{ l.username || "-" }}</td>
                 <td class="px-4 py-2.5 font-mono text-[11px] text-brand-700">{{ l.action }}</td>
                 <td class="px-4 py-2.5 text-slate-700">{{ l.description }}</td>

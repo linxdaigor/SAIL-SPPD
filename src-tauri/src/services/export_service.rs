@@ -73,6 +73,7 @@ pub fn export_to_xlsx(
                 "No" | "Hari" | "Dalam Daerah" | "Luar Daerah" | "Total Perjalanan"
                     | "Total Hari" | "Jumlah Surat Tugas" | "Surat Tugas Unik"
                     | "Total Partisipasi" | "Partisipasi Pegawai" | "Total Hari Pegawai"
+                    | "Jumlah Kunjungan" | "Total Peserta"
             );
             if is_numeric_col {
                 if let Ok(num) = val.parse::<f64>() {
@@ -331,14 +332,20 @@ pub fn export_to_pdf(
         .map(|(i, c)| {
             if i == 0 && c == "No" {
                 4.0
-            } else if c == "Hari" {
-                6.5
-            } else if c == "Dalam Daerah" || c == "Luar Daerah" || c == "Total Perjalanan" {
+            } else if c == "Hari" || c == "Total Hari" {
+                7.0
+            } else if c == "Dalam Daerah"
+                || c == "Luar Daerah"
+                || c == "Total Perjalanan"
+                || c == "Jumlah Kunjungan"
+            {
                 8.5
-            } else if c.contains("Tgl") || c.contains("Berangkat") || c.contains("Kembali") {
+            } else if c == "Periode Bulan" || c.contains("Tgl") || c.contains("Berangkat") || c.contains("Kembali") {
                 11.0
-            } else if c.contains("Keperluan") || c.contains("Peserta") || c.contains("Tujuan") {
-                19.0
+            } else if c.contains("Keperluan") || c.contains("Peserta") || c.contains("Tujuan") || c.contains("No. Surat") {
+                17.5
+            } else if c.contains("Nama") {
+                15.0
             } else {
                 13.0
             }

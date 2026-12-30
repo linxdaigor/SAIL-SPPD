@@ -5,7 +5,7 @@ defineProps<{
   show: boolean;
   title: string;
   subtitle?: string;
-  maxWidth?: "md" | "lg" | "xl" | "2xl" | "4xl";
+  maxWidth?: "md" | "lg" | "xl" | "2xl" | "4xl" | "5xl";
 }>();
 
 const emit = defineEmits<{
@@ -18,6 +18,7 @@ const widthClass = {
   xl: "max-w-xl",
   "2xl": "max-w-2xl",
   "4xl": "max-w-4xl",
+  "5xl": "max-w-5xl",
 };
 </script>
 

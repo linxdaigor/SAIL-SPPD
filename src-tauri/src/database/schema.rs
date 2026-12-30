@@ -146,3 +146,23 @@ ALTER TABLE trip_participants ADD COLUMN ret_origin TEXT NOT NULL DEFAULT '';
 ALTER TABLE trip_participants ADD COLUMN ret_destination TEXT NOT NULL DEFAULT '';
 ALTER TABLE trip_participants ADD COLUMN ret_price INTEGER NOT NULL DEFAULT 0;
 "#;
+
+pub const MIGRATION_003_NAME: &str = "003_trip_evidences";
+
+pub const MIGRATION_003_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS trip_evidences (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    official_trip_id INTEGER REFERENCES official_trips(id) ON DELETE SET NULL,
+    title TEXT NOT NULL,
+    original_file_name TEXT NOT NULL,
+    stored_file_name TEXT NOT NULL UNIQUE,
+    file_path TEXT NOT NULL,
+    file_size_bytes INTEGER NOT NULL CHECK (file_size_bytes > 0 AND file_size_bytes <= 10485760),
+    notes TEXT NOT NULL DEFAULT '',
+    uploaded_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_evidences_trip ON trip_evidences(official_trip_id);
+CREATE INDEX IF NOT EXISTS idx_evidences_created ON trip_evidences(created_at DESC);
+"#;

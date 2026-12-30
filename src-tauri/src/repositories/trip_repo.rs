@@ -7,7 +7,9 @@ use crate::models::trip::{
     CheckOverlapInput, OfficialTrip, OfficialTripDetail, SaveTripResult, TripFilter, TripInput,
     TripOverlapWarning, TripParticipantDetailInput, TripParticipantInfo,
 };
-use crate::utils::date::{calculate_inclusive_days, now_iso, parse_iso_date};
+use crate::utils::date::{
+    calculate_inclusive_days, format_dd_mm_yyyy, now_iso, parse_iso_date,
+};
 
 fn validate_trip_input(input: &TripInput) -> AppResult<(String, String, i64)> {
     let assignment_number = input.assignment_number.trim();
@@ -465,6 +467,29 @@ fn ensure_participants_valid(
     Ok(())
 }
 
+fn reject_if_overlaps(warnings: &[TripOverlapWarning]) -> AppResult<()> {
+    if warnings.is_empty() {
+        return Ok(());
+    }
+    let details: Vec<String> = warnings
+        .iter()
+        .map(|w| {
+            format!(
+                "{} sudah memiliki Surat Tugas '{}' ke {} ({} s.d. {})",
+                w.employee_name,
+                w.conflicting_assignment_number,
+                w.conflicting_destination,
+                format_dd_mm_yyyy(&w.conflicting_departure_date),
+                format_dd_mm_yyyy(&w.conflicting_return_date)
+            )
+        })
+        .collect();
+    Err(AppError::Validation(format!(
+        "Jadwal perjalanan dinas tumpang tindih ditolak (pegawai tidak boleh melaksanakan 2 perjalanan pada tanggal yang sama): {}",
+        details.join("; ")
+    )))
+}
+
 pub fn create_trip(
     conn: &mut Connection,
     input: &TripInput,
@@ -496,6 +521,7 @@ pub fn create_trip(
             participant_ids: input.participant_ids.clone(),
         },
     )?;
+    reject_if_overlaps(&overlap_warnings)?;
 
     let detail_map: HashMap<i64, &TripParticipantDetailInput> = input
         .participant_details
@@ -606,6 +632,7 @@ pub fn update_trip(
             participant_ids: input.participant_ids.clone(),
         },
     )?;
+    reject_if_overlaps(&overlap_warnings)?;
 
     let detail_map: HashMap<i64, &TripParticipantDetailInput> = input
         .participant_details

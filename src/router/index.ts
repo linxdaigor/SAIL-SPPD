@@ -7,6 +7,7 @@ import EmployeesPage from "@/pages/Employees/EmployeesPage.vue";
 import DepartmentsPage from "@/pages/Departments/DepartmentsPage.vue";
 import ReportsPage from "@/pages/Reports/ReportsPage.vue";
 import ImportsPage from "@/pages/Imports/ImportsPage.vue";
+import EvidencePage from "@/pages/Evidence/EvidencePage.vue";
 import SettingsPage from "@/pages/Settings/SettingsPage.vue";
 
 const router = createRouter({
@@ -19,6 +20,7 @@ const router = createRouter({
     { path: "/departments", name: "departments", component: DepartmentsPage },
     { path: "/reports", name: "reports", component: ReportsPage },
     { path: "/imports", name: "imports", component: ImportsPage },
+    { path: "/evidences", name: "evidences", component: EvidencePage },
     { path: "/settings", name: "settings", component: SettingsPage },
   ],
 });

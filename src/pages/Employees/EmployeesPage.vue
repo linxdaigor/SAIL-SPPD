@@ -7,6 +7,7 @@ import AppModal from "@/components/ui/AppModal.vue";
 import StatusBadge from "@/components/ui/StatusBadge.vue";
 import { api, extractErrorMessage } from "@/services/api";
 import { useToast } from "@/composables/useToast";
+import { formatDateDDMMYYYY } from "@/utils/date";
 import type { Department, Employee, EmployeeTripHistoryItem } from "@/types";
 
 const toast = useToast();
@@ -458,7 +459,7 @@ onMounted(loadData);
                 <td class="px-3 py-2 text-slate-700">{{ item.destination }}</td>
                 <td class="px-3 py-2 text-slate-600">{{ item.purpose }}</td>
                 <td class="px-3 py-2 text-slate-600">
-                  {{ item.departureDate }} s.d. {{ item.returnDate }}
+                  {{ formatDateDDMMYYYY(item.departureDate) }} s.d. {{ formatDateDDMMYYYY(item.returnDate) }}
                 </td>
                 <td class="px-3 py-2 text-right font-semibold text-slate-800">
                   {{ item.durationDays }} hari

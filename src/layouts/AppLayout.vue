@@ -8,6 +8,7 @@ import {
   Building2,
   BarChart3,
   FileSpreadsheet,
+  FileUp,
   Settings,
   LogOut,
 } from "lucide-vue-next";
@@ -27,6 +28,7 @@ const navItems = [
   { to: "/departments", label: "Bidang", icon: Building2 },
   { to: "/reports", label: "Laporan & Ekspor", icon: BarChart3 },
   { to: "/imports", label: "Impor Excel", icon: FileSpreadsheet },
+  { to: "/evidences", label: "Upload Evidence", icon: FileUp },
   { to: "/settings", label: "Pengaturan & Backup", icon: Settings },
 ];
 

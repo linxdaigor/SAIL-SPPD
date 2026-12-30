@@ -15,6 +15,7 @@ import MonthlyTripsChart from "@/components/charts/MonthlyTripsChart.vue";
 import TripTypeDoughnutChart from "@/components/charts/TripTypeDoughnutChart.vue";
 import { api, extractErrorMessage } from "@/services/api";
 import { useToast } from "@/composables/useToast";
+import { formatDateDDMMYYYY } from "@/utils/date";
 import type { DashboardSummary, Employee } from "@/types";
 
 const router = useRouter();
@@ -409,8 +410,8 @@ onMounted(async () => {
                     />
                   </td>
                   <td class="px-4 py-2.5 text-slate-700">{{ t.destination }}</td>
-                  <td class="px-4 py-2.5 text-slate-600">{{ t.departureDate }}</td>
-                  <td class="px-4 py-2.5 text-slate-600">{{ t.returnDate }}</td>
+                  <td class="px-4 py-2.5 text-slate-600">{{ formatDateDDMMYYYY(t.departureDate) }}</td>
+                  <td class="px-4 py-2.5 text-slate-600">{{ formatDateDDMMYYYY(t.returnDate) }}</td>
                   <td class="px-4 py-2.5 text-right font-semibold text-slate-800">
                     {{ t.participantCount }} org
                   </td>

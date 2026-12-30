@@ -5,13 +5,16 @@ mod integration_tests {
 
     use crate::database::connection::{initialize_in_memory_for_test, open_configured_connection};
     use crate::database::migrations::run_migrations;
+    use crate::models::auth::OpdSettings;
     use crate::models::department::DepartmentInput;
     use crate::models::employee::EmployeeInput;
+    use crate::models::evidence::UploadEvidenceInput;
     use crate::models::import::ImportColumnMapping;
     use crate::models::report::ReportFilter;
     use crate::models::trip::{TripFilter, TripInput, TripParticipantDetailInput};
     use crate::repositories::{
-        auth_repo, dashboard_repo, department_repo, employee_repo, report_repo, trip_repo,
+        auth_repo, dashboard_repo, department_repo, employee_repo, evidence_repo, report_repo,
+        trip_repo,
     };
     use crate::services::{backup_service, export_service, import_service};
     use crate::utils::password::verify_password;
@@ -148,11 +151,11 @@ mod integration_tests {
         assert_eq!(saved.trip.participants.len(), 2);
         assert_eq!(saved.trip.participants[0].total_paid, 4_336_595);
 
-        // Overlap warning when emp1 has another trip on 2026-03-11..13
-        let saved2 = trip_repo::create_trip(
+        // Overlapping trip when emp1 has another trip on 2026-03-11..13 MUST BE REJECTED
+        let overlap_err = trip_repo::create_trip(
             &mut conn,
             &TripInput {
-                assignment_number: "090/002/BKAD/2026".to_string(),
+                assignment_number: "090/002-CONFLICT/BKAD/2026".to_string(),
                 assignment_date: "2026-03-10".to_string(),
                 trip_type: "dalam_daerah".to_string(),
                 destination: "Kecamatan B".to_string(),
@@ -165,9 +168,29 @@ mod integration_tests {
                 participant_details: vec![],
             },
             Some(1),
+        );
+        assert!(overlap_err.is_err());
+
+        // Non-overlapping trip on 2026-03-15..17 succeeds
+        let saved2 = trip_repo::create_trip(
+            &mut conn,
+            &TripInput {
+                assignment_number: "090/002/BKAD/2026".to_string(),
+                assignment_date: "2026-03-10".to_string(),
+                trip_type: "dalam_daerah".to_string(),
+                destination: "Kecamatan B".to_string(),
+                destination_institution: "Kantor Camat".to_string(),
+                purpose: "Verifikasi".to_string(),
+                departure_date: "2026-03-15".to_string(),
+                return_date: "2026-03-17".to_string(),
+                notes: "".to_string(),
+                participant_ids: vec![emp1.id],
+                participant_details: vec![],
+            },
+            Some(1),
         )
         .unwrap();
-        assert_eq!(saved2.overlap_warnings.len(), 1);
+        assert_eq!(saved2.overlap_warnings.len(), 0);
 
         // Check dashboard summary (2 unique trips, 3 participations)
         let summary = dashboard_repo::get_dashboard_summary(&conn, Some(2026), None).unwrap();
@@ -359,6 +382,225 @@ mod integration_tests {
         let restored = backup_service::restore_backup(&mut conn, &bk_path, &backups_dir, Some(1)).unwrap();
         assert_eq!(restored.trip_count, 1);
         assert!(PathBuf::from(restored.safety_backup_path).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_destination_regex_report_bpk_import_and_evidence_pdf() {
+        let dir = temp_dir("features");
+        let evidences_dir = dir.join("evidences");
+        let imports_dir = dir.join("imports");
+        std::fs::create_dir_all(&evidences_dir).unwrap();
+        std::fs::create_dir_all(&imports_dir).unwrap();
+
+        let mut conn = initialize_in_memory_for_test().unwrap();
+
+        // 1. Test BPK Lampiran 8a & 8b round-trip import into empty DB (auto-creates employees/depts)
+        let bpk_tpl = dir.join("rekap_perjalanan_dinas_lampiran_8a_8b.xlsx");
+        import_service::generate_import_template("bpk_lampiran", bpk_tpl.to_str().unwrap())
+            .unwrap();
+        let bpk_cfg = ImportColumnMapping {
+            mode: "bpk_lampiran".to_string(),
+            sheet_name: "LAMPIRAN 8a".to_string(),
+            mapping: HashMap::new(),
+            resolutions: None,
+        };
+        let bpk_prev =
+            import_service::preview_import(&conn, bpk_tpl.to_str().unwrap(), &bpk_cfg).unwrap();
+        assert_eq!(bpk_prev.error_count, 0);
+        assert_eq!(bpk_prev.grouped_trip_count, 2); // 1 row in 8a + 1 row in 8b
+
+        let bpk_commit = import_service::commit_import(
+            &mut conn,
+            bpk_tpl.to_str().unwrap(),
+            &bpk_cfg,
+            Some(1),
+            &imports_dir,
+        )
+        .unwrap();
+        assert_eq!(bpk_commit.imported_count, 2);
+        assert_eq!(bpk_commit.participant_links_created, 2);
+
+        let opd: OpdSettings = auth_repo::get_opd_settings(&conn).unwrap();
+        let bpk_out = report_repo::build_bpk_report_data(
+            &conn,
+            &ReportFilter {
+                year: Some(2026),
+                ..Default::default()
+            },
+            &opd,
+        )
+        .unwrap();
+        assert_eq!(bpk_out.luar_daerah_rows.len(), 1);
+        assert_eq!(bpk_out.dalam_daerah_rows.len(), 1);
+        assert_eq!(bpk_out.luar_daerah_rows[0].hotel_name, "Hotel Contoh");
+        assert_eq!(bpk_out.luar_daerah_rows[0].total_paid, 4_336_595);
+
+        // 2. Test Regex Destination Recap ("Jakarta", "JAKARTA", "  jakarta  ") with month & employee detail
+        let emp = employee_repo::list_employees(&conn, &Default::default())
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name_no_title == "BUDI SANTOSO")
+            .unwrap();
+        for (idx, (dest, d1)) in [
+            ("JAKARTA", "2026-02-12"),
+            ("  jakarta  ", "2026-02-20"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            trip_repo::create_trip(
+                &mut conn,
+                &TripInput {
+                    assignment_number: format!("ST-REGEX-{}", idx),
+                    assignment_date: d1.to_string(),
+                    trip_type: "luar_daerah".to_string(),
+                    destination: dest.to_string(),
+                    destination_institution: "Kemendagri".to_string(),
+                    purpose: "Koordinasi".to_string(),
+                    departure_date: d1.to_string(),
+                    return_date: d1.to_string(),
+                    notes: "".to_string(),
+                    participant_ids: vec![emp.id],
+                    participant_details: vec![],
+                },
+                Some(1),
+            )
+            .unwrap();
+        }
+
+        let dest_report = report_repo::build_report_data(
+            &conn,
+            &ReportFilter {
+                report_type: Some("destination_recap".to_string()),
+                year: Some(2026),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            dest_report.columns,
+            vec![
+                "No",
+                "Tujuan Perjalanan",
+                "Jumlah Kunjungan",
+                "Dalam Daerah",
+                "Luar Daerah",
+                "Total Peserta",
+                "Total Hari",
+            ]
+        );
+        let jakarta_summary = dest_report
+            .rows
+            .iter()
+            .find(|r| r[1].eq_ignore_ascii_case("jakarta"))
+            .expect("Jakarta summary row");
+        assert_eq!(jakarta_summary[2], "3"); // 1 from 8a + 2 added ("JAKARTA", "  jakarta  ")
+
+        let dest_detail_report = report_repo::build_report_data(
+            &conn,
+            &ReportFilter {
+                report_type: Some("destination_employee_detail".to_string()),
+                year: Some(2026),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            dest_detail_report.columns,
+            vec![
+                "No",
+                "Periode Bulan",
+                "Tujuan Perjalanan",
+                "Nama Pegawai",
+                "NIP",
+                "Dalam Daerah",
+                "Luar Daerah",
+                "Jumlah Kunjungan",
+                "Total Hari",
+                "No. Surat Tugas",
+            ]
+        );
+        let jakarta_row = dest_detail_report
+            .rows
+            .iter()
+            .find(|r| r[2].eq_ignore_ascii_case("jakarta") && r[3] == "BUDI SANTOSO")
+            .expect("Jakarta row for BUDI SANTOSO in Februari 2026");
+        assert_eq!(jakarta_row[1], "Februari 2026");
+        assert_eq!(jakarta_row[7], "3"); // 1 from 8a (2026-02-03) + 2 added in Feb 2026
+
+        let dest_xlsx = dir.join("rekap_tujuan.xlsx");
+        let dest_pdf = dir.join("rekap_tujuan.pdf");
+        export_service::export_to_xlsx(&dest_report, &opd, dest_xlsx.to_str().unwrap()).unwrap();
+        export_service::export_to_pdf(&dest_report, &opd, dest_pdf.to_str().unwrap()).unwrap();
+        assert!(dest_xlsx.exists());
+        assert!(dest_pdf.exists());
+
+        // 3. Test PDF Evidence validation & CRUD
+        let bad_ext = dir.join("note.txt");
+        std::fs::write(&bad_ext, b"hello").unwrap();
+        assert!(evidence_repo::upload_evidence(
+            &conn,
+            &evidences_dir,
+            &UploadEvidenceInput {
+                official_trip_id: None,
+                title: "Invalid ext".to_string(),
+                source_path: bad_ext.to_string_lossy().to_string(),
+                notes: "".to_string(),
+            },
+            Some(1)
+        )
+        .is_err());
+
+        let too_big = dir.join("oversized.pdf");
+        let mut big_bytes = b"%PDF-1.4\n".to_vec();
+        big_bytes.resize((10 * 1024 * 1024) + 100, b'0');
+        std::fs::write(&too_big, &big_bytes).unwrap();
+        assert!(evidence_repo::upload_evidence(
+            &conn,
+            &evidences_dir,
+            &UploadEvidenceInput {
+                official_trip_id: None,
+                title: "Too big".to_string(),
+                source_path: too_big.to_string_lossy().to_string(),
+                notes: "".to_string(),
+            },
+            Some(1)
+        )
+        .is_err());
+
+        let valid_pdf = dir.join("laporan_sppd.pdf");
+        std::fs::write(&valid_pdf, b"%PDF-1.4\n%Valid test PDF\n%%EOF").unwrap();
+        let saved_ev = evidence_repo::upload_evidence(
+            &conn,
+            &evidences_dir,
+            &UploadEvidenceInput {
+                official_trip_id: Some(1),
+                title: "Bukti Laporan Jakarta".to_string(),
+                source_path: valid_pdf.to_string_lossy().to_string(),
+                notes: "Lampiran PDF".to_string(),
+            },
+            Some(1),
+        )
+        .unwrap();
+        assert_eq!(saved_ev.title, "Bukti Laporan Jakarta");
+        assert_eq!(
+            evidence_repo::list_evidences(&conn, Some("Jakarta"), None)
+                .unwrap()
+                .len(),
+            1
+        );
+        let payload = evidence_repo::get_evidence_pdf_data(&conn, saved_ev.id).unwrap();
+        assert!(!payload.data_base64.is_empty());
+
+        evidence_repo::delete_evidence(&conn, saved_ev.id, Some(1)).unwrap();
+        assert_eq!(
+            evidence_repo::list_evidences(&conn, None, None)
+                .unwrap()
+                .len(),
+            0
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

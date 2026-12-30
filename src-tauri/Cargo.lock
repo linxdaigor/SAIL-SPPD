@@ -2904,6 +2904,7 @@ dependencies = [
  "csv",
  "printpdf",
  "rand",
+ "regex",
  "rusqlite",
  "rust_xlsxwriter",
  "serde",

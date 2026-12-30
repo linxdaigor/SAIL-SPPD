@@ -36,7 +36,7 @@ pub fn parse_flexible_date(input: &str, field_name: &str) -> AppResult<NaiveDate
         )));
     }
 
-    let formats = [
+    let four_digit_formats = [
         "%Y-%m-%d",
         "%d/%m/%Y",
         "%d-%m-%Y",
@@ -44,7 +44,16 @@ pub fn parse_flexible_date(input: &str, field_name: &str) -> AppResult<NaiveDate
         "%d.%m.%Y",
         "%m/%d/%Y",
     ];
-    for fmt in formats {
+    for fmt in four_digit_formats {
+        if let Ok(d) = NaiveDate::parse_from_str(trimmed, fmt) {
+            if d.year() >= 1900 {
+                return Ok(d);
+            }
+        }
+    }
+
+    let two_digit_formats = ["%d/%m/%y", "%d-%m-%y", "%m/%d/%y"];
+    for fmt in two_digit_formats {
         if let Ok(d) = NaiveDate::parse_from_str(trimmed, fmt) {
             return Ok(d);
         }
@@ -76,6 +85,20 @@ pub fn calculate_inclusive_days(departure: NaiveDate, return_date: NaiveDate) ->
         ));
     }
     Ok((return_date - departure).num_days() + 1)
+}
+
+pub fn format_dd_mm_yyyy(iso_date: &str) -> String {
+    let trimmed = iso_date.trim();
+    if trimmed.is_empty() {
+        return "-".to_string();
+    }
+    if let Ok(d) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        d.format("%d-%m-%Y").to_string()
+    } else if let Ok(d) = parse_flexible_date(trimmed, "Tanggal") {
+        d.format("%d-%m-%Y").to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 pub fn format_indonesian_date(iso_date: &str) -> String {
@@ -138,6 +161,14 @@ mod tests {
         assert_eq!(
             parse_flexible_date("15-03-2026", "Tanggal").unwrap().to_string(),
             "2026-03-15"
+        );
+        assert_eq!(
+            parse_flexible_date("03/02/26", "Tanggal").unwrap().to_string(),
+            "2026-02-03"
+        );
+        assert_eq!(
+            format_dd_mm_yyyy("2026-02-03"),
+            "03-02-2026"
         );
     }
 }

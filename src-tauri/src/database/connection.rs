@@ -15,6 +15,7 @@ pub struct AppPaths {
     pub imports_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub config_dir: PathBuf,
+    pub evidences_dir: PathBuf,
 }
 
 impl AppPaths {
@@ -25,6 +26,7 @@ impl AppPaths {
         let imports_dir = base_dir.join("imports");
         let logs_dir = base_dir.join("logs");
         let config_dir = base_dir.join("config");
+        let evidences_dir = base_dir.join("evidences");
 
         for dir in [
             &base_dir,
@@ -34,6 +36,7 @@ impl AppPaths {
             &imports_dir,
             &logs_dir,
             &config_dir,
+            &evidences_dir,
         ] {
             std::fs::create_dir_all(dir)?;
         }
@@ -46,6 +49,7 @@ impl AppPaths {
             imports_dir,
             logs_dir,
             config_dir,
+            evidences_dir,
         })
     }
 }

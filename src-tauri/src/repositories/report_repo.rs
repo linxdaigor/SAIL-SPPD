@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+
+use regex::Regex;
 use rusqlite::{params, Connection};
 
 use crate::error::AppResult;
@@ -7,7 +10,7 @@ use crate::models::report::{
 };
 use crate::models::trip::TripFilter;
 use crate::repositories::trip_repo::list_trips;
-use crate::utils::date::format_indonesian_date;
+use crate::utils::date::format_dd_mm_yyyy;
 
 fn trip_type_label(code: &str) -> &'static str {
     match code {
@@ -24,14 +27,70 @@ fn build_period_label(filter: &ReportFilter) -> String {
     ) {
         return format!(
             "{} s.d. {}",
-            format_indonesian_date(s),
-            format_indonesian_date(e)
+            format_dd_mm_yyyy(s),
+            format_dd_mm_yyyy(e)
         );
     }
     if let Some(y) = filter.year {
         return format!("Tahun {}", y);
     }
     "Semua Periode".to_string()
+}
+
+fn format_indonesian_month_year(ym: &str) -> String {
+    let parts: Vec<&str> = ym.trim().split('-').collect();
+    if parts.len() == 2 {
+        let month_name = match parts[1] {
+            "01" => "Januari",
+            "02" => "Februari",
+            "03" => "Maret",
+            "04" => "April",
+            "05" => "Mei",
+            "06" => "Juni",
+            "07" => "Juli",
+            "08" => "Agustus",
+            "09" => "September",
+            "10" => "Oktober",
+            "11" => "November",
+            "12" => "Desember",
+            _ => parts[1],
+        };
+        format!("{} {}", month_name, parts[0])
+    } else {
+        ym.to_string()
+    }
+}
+
+fn to_title_case_destination(cleaned: &str) -> String {
+    let re_word = Regex::new(r"(?i)\b([a-zA-Z])([a-zA-Z]*)").expect("valid word regex");
+    re_word
+        .replace_all(&cleaned.to_lowercase(), |caps: &regex::Captures| {
+            let first = caps[1].to_uppercase();
+            let rest = &caps[2];
+            format!("{}{}", first, rest)
+        })
+        .to_string()
+}
+
+/// Normalize destination text using REGEX so variations like "Jakarta", "JAKARTA",
+/// and "  jakarta  " are counted together as the same destination.
+pub fn normalize_destination_key(raw: &str) -> (String, String) {
+    let re_edge_punct = Regex::new(r"^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$").expect("valid regex");
+    let re_spaces = Regex::new(r"\s+").expect("valid regex");
+    let re_case_prefix = Regex::new(r"(?i)^(kota|kab\.?|kabupaten)\s+").expect("valid regex");
+
+    let collapsed = re_spaces.replace_all(raw.trim(), " ");
+    let trimmed = re_edge_punct.replace_all(&collapsed, "");
+    let key = trimmed.to_lowercase();
+    let _ = re_case_prefix; // preserves exact wording while folding case & whitespace
+    let display = if trimmed.is_empty() {
+        "-".to_string()
+    } else if trimmed == trimmed.to_uppercase() || trimmed == trimmed.to_lowercase() {
+        to_title_case_destination(&trimmed)
+    } else {
+        trimmed.to_string()
+    };
+    (key, display)
 }
 
 pub fn build_report_data(conn: &Connection, filter: &ReportFilter) -> AppResult<ReportTableData> {
@@ -115,12 +174,12 @@ pub fn build_report_data(conn: &Connection, filter: &ReportFilter) -> AppResult<
                     vec![
                         (i + 1).to_string(),
                         t.assignment_number,
-                        t.assignment_date,
+                        format_dd_mm_yyyy(&t.assignment_date),
                         trip_type_label(&t.trip_type).to_string(),
                         t.destination,
                         t.purpose,
-                        t.departure_date,
-                        t.return_date,
+                        format_dd_mm_yyyy(&t.departure_date),
+                        format_dd_mm_yyyy(&t.return_date),
                         t.duration_days.to_string(),
                         t.participant_names.join(", "),
                     ]
@@ -131,6 +190,296 @@ pub fn build_report_data(conn: &Connection, filter: &ReportFilter) -> AppResult<
                 title: title.to_string(),
                 period_label,
                 columns,
+                rows,
+                total_rows,
+                dalam_daerah_total,
+                luar_daerah_total,
+                total_trips_summary,
+            })
+        }
+        "destination_recap" => {
+            let mut stmt = conn.prepare(
+                "SELECT ot.destination,
+                        ot.trip_type,
+                        ot.duration_days,
+                        (SELECT COUNT(*) FROM trip_participants tp WHERE tp.official_trip_id = ot.id) AS p_count
+                 FROM official_trips ot
+                 WHERE ot.deleted_at IS NULL
+                   AND (?1 IS NULL OR ot.trip_type = ?1)
+                   AND (?2 IS NULL OR strftime('%Y', ot.departure_date) = ?2)
+                   AND (?3 IS NULL OR ot.departure_date >= ?3)
+                   AND (?4 IS NULL OR ot.departure_date <= ?4)
+                   AND (?5 IS NULL OR EXISTS (
+                        SELECT 1 FROM trip_participants tp2
+                        JOIN employees e2 ON e2.id = tp2.employee_id
+                        WHERE tp2.official_trip_id = ot.id AND e2.department_id = ?5
+                   ))
+                   AND (?6 IS NULL OR EXISTS (
+                        SELECT 1 FROM trip_participants tp3
+                        WHERE tp3.official_trip_id = ot.id AND tp3.employee_id = ?6
+                   ))",
+            )?;
+
+            struct DestAcc {
+                display: String,
+                visit_count: i64,
+                dd_count: i64,
+                ld_count: i64,
+                participant_count: i64,
+                total_days: i64,
+            }
+
+            let mut groups: HashMap<String, DestAcc> = HashMap::new();
+            let mut dalam_daerah_total = 0i64;
+            let mut luar_daerah_total = 0i64;
+            let mut total_trips_summary = 0i64;
+
+            let mapped = stmt.query_map(
+                params![
+                    trip_type_filter,
+                    year_str,
+                    start_date,
+                    end_date,
+                    filter.department_id,
+                    filter.employee_id
+                ],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                },
+            )?;
+
+            for item in mapped {
+                let (dest_raw, ttype, days, p_count) = item?;
+                let (key, display) = normalize_destination_key(&dest_raw);
+                let dd = if ttype == "dalam_daerah" { 1 } else { 0 };
+                let ld = if ttype == "luar_daerah" { 1 } else { 0 };
+                dalam_daerah_total += dd;
+                luar_daerah_total += ld;
+                total_trips_summary += 1;
+
+                let entry = groups.entry(key).or_insert(DestAcc {
+                    display: display.clone(),
+                    visit_count: 0,
+                    dd_count: 0,
+                    ld_count: 0,
+                    participant_count: 0,
+                    total_days: 0,
+                });
+                if entry.display == to_title_case_destination(&entry.display)
+                    && display != display.to_uppercase()
+                    && display != display.to_lowercase()
+                {
+                    entry.display = display;
+                }
+                entry.visit_count += 1;
+                entry.dd_count += dd;
+                entry.ld_count += ld;
+                entry.participant_count += p_count;
+                entry.total_days += days;
+            }
+
+            let mut list: Vec<DestAcc> = groups.into_values().collect();
+            list.sort_by(|a, b| {
+                b.visit_count
+                    .cmp(&a.visit_count)
+                    .then_with(|| a.display.to_lowercase().cmp(&b.display.to_lowercase()))
+            });
+
+            let rows: Vec<Vec<String>> = list
+                .into_iter()
+                .enumerate()
+                .map(|(i, acc)| {
+                    vec![
+                        (i + 1).to_string(),
+                        acc.display,
+                        acc.visit_count.to_string(),
+                        acc.dd_count.to_string(),
+                        acc.ld_count.to_string(),
+                        acc.participant_count.to_string(),
+                        acc.total_days.to_string(),
+                    ]
+                })
+                .collect();
+            let total_rows = rows.len();
+
+            Ok(ReportTableData {
+                title: "Rekap Tujuan Perjalanan Dinas".to_string(),
+                period_label,
+                columns: vec![
+                    "No".to_string(),
+                    "Tujuan Perjalanan".to_string(),
+                    "Jumlah Kunjungan".to_string(),
+                    "Dalam Daerah".to_string(),
+                    "Luar Daerah".to_string(),
+                    "Total Peserta".to_string(),
+                    "Total Hari".to_string(),
+                ],
+                rows,
+                total_rows,
+                dalam_daerah_total,
+                luar_daerah_total,
+                total_trips_summary,
+            })
+        }
+        "destination_employee_detail" => {
+            let mut stmt = conn.prepare(
+                "SELECT strftime('%Y-%m', ot.departure_date) AS ym,
+                        ot.destination,
+                        e.id,
+                        e.name,
+                        COALESCE(e.nip, '-'),
+                        ot.trip_type,
+                        ot.duration_days,
+                        ot.assignment_number
+                 FROM trip_participants tp
+                 JOIN official_trips ot ON ot.id = tp.official_trip_id
+                 JOIN employees e ON e.id = tp.employee_id
+                 WHERE ot.deleted_at IS NULL
+                   AND (?1 IS NULL OR ot.trip_type = ?1)
+                   AND (?2 IS NULL OR strftime('%Y', ot.departure_date) = ?2)
+                   AND (?3 IS NULL OR ot.departure_date >= ?3)
+                   AND (?4 IS NULL OR ot.departure_date <= ?4)
+                   AND (?5 IS NULL OR e.department_id = ?5)
+                   AND (?6 IS NULL OR e.id = ?6)
+                 ORDER BY ym ASC, ot.departure_date ASC, e.name ASC",
+            )?;
+
+            struct DestEmpMonthAcc {
+                ym: String,
+                ym_label: String,
+                dest_display: String,
+                employee_name: String,
+                nip: String,
+                visit_count: i64,
+                dd_count: i64,
+                ld_count: i64,
+                total_days: i64,
+                assignment_numbers: Vec<String>,
+            }
+
+            let mut groups: HashMap<(String, String, i64), DestEmpMonthAcc> = HashMap::new();
+            let mut dalam_daerah_total = 0i64;
+            let mut luar_daerah_total = 0i64;
+            let mut total_trips_summary = 0i64;
+
+            let mapped = stmt.query_map(
+                params![
+                    trip_type_filter,
+                    year_str,
+                    start_date,
+                    end_date,
+                    filter.department_id,
+                    filter.employee_id
+                ],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, String>(7)?,
+                    ))
+                },
+            )?;
+
+            for item in mapped {
+                let (ym, dest_raw, emp_id, emp_name, nip, ttype, days, assign_no) = item?;
+                let (dest_key, dest_display) = normalize_destination_key(&dest_raw);
+                let dd = if ttype == "dalam_daerah" { 1 } else { 0 };
+                let ld = if ttype == "luar_daerah" { 1 } else { 0 };
+                dalam_daerah_total += dd;
+                luar_daerah_total += ld;
+                total_trips_summary += 1;
+
+                let entry = groups
+                    .entry((ym.clone(), dest_key, emp_id))
+                    .or_insert_with(|| DestEmpMonthAcc {
+                        ym_label: format_indonesian_month_year(&ym),
+                        ym,
+                        dest_display: dest_display.clone(),
+                        employee_name: emp_name,
+                        nip,
+                        visit_count: 0,
+                        dd_count: 0,
+                        ld_count: 0,
+                        total_days: 0,
+                        assignment_numbers: Vec::new(),
+                    });
+                // Prefer mixed-case destination spelling if encountered
+                if entry.dest_display == to_title_case_destination(&entry.dest_display)
+                    && dest_display != dest_display.to_uppercase()
+                    && dest_display != dest_display.to_lowercase()
+                {
+                    entry.dest_display = dest_display;
+                }
+                entry.visit_count += 1;
+                entry.dd_count += dd;
+                entry.ld_count += ld;
+                entry.total_days += days;
+                if !entry.assignment_numbers.contains(&assign_no) {
+                    entry.assignment_numbers.push(assign_no);
+                }
+            }
+
+            let mut list: Vec<DestEmpMonthAcc> = groups.into_values().collect();
+            list.sort_by(|a, b| {
+                a.ym.cmp(&b.ym)
+                    .then_with(|| b.visit_count.cmp(&a.visit_count))
+                    .then_with(|| {
+                        a.dest_display
+                            .to_lowercase()
+                            .cmp(&b.dest_display.to_lowercase())
+                    })
+                    .then_with(|| {
+                        a.employee_name
+                            .to_lowercase()
+                            .cmp(&b.employee_name.to_lowercase())
+                    })
+            });
+
+            let rows: Vec<Vec<String>> = list
+                .into_iter()
+                .enumerate()
+                .map(|(i, acc)| {
+                    vec![
+                        (i + 1).to_string(),
+                        acc.ym_label,
+                        acc.dest_display,
+                        acc.employee_name,
+                        acc.nip,
+                        acc.dd_count.to_string(),
+                        acc.ld_count.to_string(),
+                        acc.visit_count.to_string(),
+                        acc.total_days.to_string(),
+                        acc.assignment_numbers.join(", "),
+                    ]
+                })
+                .collect();
+            let total_rows = rows.len();
+
+            Ok(ReportTableData {
+                title: "Rekap Tujuan Perjalanan Dinas per Bulan & Pegawai".to_string(),
+                period_label,
+                columns: vec![
+                    "No".to_string(),
+                    "Periode Bulan".to_string(),
+                    "Tujuan Perjalanan".to_string(),
+                    "Nama Pegawai".to_string(),
+                    "NIP".to_string(),
+                    "Dalam Daerah".to_string(),
+                    "Luar Daerah".to_string(),
+                    "Jumlah Kunjungan".to_string(),
+                    "Total Hari".to_string(),
+                    "No. Surat Tugas".to_string(),
+                ],
                 rows,
                 total_rows,
                 dalam_daerah_total,
