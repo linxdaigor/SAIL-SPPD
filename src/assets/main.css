@@ -1,0 +1,37 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --sail-primary: #7a0c1e;
+  --sail-primaryBright: #b3122e;
+  --sail-gold: #c9a227;
+  --sail-softGold: #e8c766;
+  --sail-emerald: #0e9b6b;
+  --sail-cream: #fff6e0;
+}
+
+@layer base {
+  body {
+    @apply bg-[#faf8f5] text-slate-800;
+  }
+}
+
+/* Custom scrollbar for clean desktop feel */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: #f4efe6;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #cbbda6;
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #a59479;
+}
